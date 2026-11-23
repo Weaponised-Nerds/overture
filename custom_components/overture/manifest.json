@@ -1,0 +1,13 @@
+{
+  "domain": "overture",
+  "name": "Overture",
+  "version": "0.9.0",
+  "documentation": "https://github.com/Weaponised-Nerds/overture",
+  "issue_tracker": "https://github.com/Weaponised-Nerds/overture/issues",
+  "dependencies": ["http", "webhook", "frontend", "panel_custom", "websocket_api"],
+  "after_dependencies": ["onboarding", "zeroconf", "ssdp", "dhcp", "usb", "bluetooth"],
+  "codeowners": ["@weaponised-nerds"],
+  "config_flow": true,
+  "iot_class": "local_push",
+  "integration_type": "hub"
+}
