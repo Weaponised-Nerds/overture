@@ -1,0 +1,117 @@
+blueprint:
+  name: Overture - Trial weeks (Conductor on/off)
+  description: >-
+    For homes taking part in a trial. Every week, on the weekday the trial starts, this
+    flips the Conductor Customer Opt-Out switch so Conductor runs one week and rests the
+    next. Weeks where the switch is on are the trial's control weeks.
+
+    It only acts at the weekly change-over, so a household that opts out by hand in a
+    Conductor week keeps its choice until the next change-over. After the last trial
+    week it switches the opt-out off (Conductor back on) and does nothing more, so the
+    automation can then be turned off or deleted. To apply the current week straight
+    away, use Run actions on the automation.
+  domain: automation
+  author: Weaponised Nerds
+  homeassistant:
+    min_version: "2024.10.0"
+  source_url: https://github.com/Weaponised-Nerds/overture/blob/main/custom_components/overture/blueprints/automation/overture_trial_weekly_opt_out.yaml
+  input:
+    trial_start:
+      name: First trial week starts
+      description: The first change-over. Every week after changes over on the same weekday.
+      selector:
+        date: {}
+    first_week:
+      name: First week
+      description: >-
+        Whether Conductor runs or rests in the first trial week. Give half the homes
+        each value so both groups swap every week.
+      default: conductor_on
+      selector:
+        select:
+          options:
+            - label: Conductor on (opt-out off)
+              value: conductor_on
+            - label: Conductor off (opt-out on)
+              value: conductor_off
+    trial_weeks:
+      name: Number of trial weeks
+      description: >-
+        After this many weeks Conductor is switched back on and the automation stops
+        changing anything. 0 keeps alternating until the automation is turned off.
+      default: 8
+      selector:
+        number:
+          min: 0
+          max: 104
+          mode: box
+    changeover_time:
+      name: Change-over time
+      default: "00:00:00"
+      selector:
+        time: {}
+    opt_out_switch:
+      name: Conductor opt-out switch
+      description: Leave empty to use Overture's own Conductor Customer Opt-Out switch.
+      default: ""
+      selector:
+        entity:
+          filter:
+            - integration: overture
+              domain: switch
+    arm_helper:
+      name: Control-week helper (optional)
+      description: >-
+        A toggle helper that is on during control weeks (Conductor off) and off
+        otherwise, so the trial's data can record which week is which.
+      default: ""
+      selector:
+        entity:
+          filter:
+            - domain: input_boolean
+
+mode: single
+max_exceeded: silent
+
+triggers:
+  - trigger: time
+    at: !input changeover_time
+
+variables:
+  trial_start: !input trial_start
+  first_week: !input first_week
+  trial_weeks: !input trial_weeks
+  opt_out_input: !input opt_out_switch
+  arm_helper: !input arm_helper
+  day: "{{ (now().date() - as_datetime(trial_start ~ 'T00:00:00').date()).days }}"
+  week: "{{ day // 7 }}"
+  finished: "{{ (trial_weeks | int(0)) > 0 and week >= (trial_weeks | int(0)) }}"
+  # Even weeks repeat the first week, odd weeks swap it
+  control_week: >-
+    {{ not finished and ((week % 2 == 0) == (first_week == 'conductor_off')) }}
+  opt_out_switch: >-
+    {% if opt_out_input %}{{ opt_out_input }}{% else %}
+    {%- set found = integration_entities('overture') | select('match', 'switch[.].*opt_out') | list -%}
+    {{ found | first | default('switch.conductor_dr_event_opt_out') }}{% endif %}
+
+conditions:
+  # Only the weekly change-over, from the first trial day up to the day the trial ends
+  - condition: template
+    value_template: >-
+      {{ day >= 0 and day % 7 == 0
+         and ((trial_weeks | int(0)) == 0 or week <= (trial_weeks | int(0))) }}
+
+actions:
+  # Run actions from the editor skips the condition; still do nothing before the trial
+  - condition: template
+    value_template: "{{ day >= 0 }}"
+  - action: "switch.turn_{{ 'on' if control_week else 'off' }}"
+    target:
+      entity_id: "{{ opt_out_switch }}"
+  - if:
+      - condition: template
+        value_template: "{{ arm_helper != '' }}"
+    then:
+      - action: "input_boolean.turn_{{ 'on' if control_week else 'off' }}"
+        target:
+          entity_id: "{{ arm_helper }}"
