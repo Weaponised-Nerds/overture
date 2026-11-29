@@ -24,6 +24,7 @@ except ImportError:  # loaded on its own by the tests
 BUILT_IN = "built_in"  # ships with Home Assistant: overture_start_adding_integration can add it
 MARKETPLACE = "marketplace"  # a community integration from Settings > Marketplace
 SMART_SWITCH = "smart_switch"  # no integration: an electrician fits a smart switch on its circuit
+COMING_SOON = "coming_soon"  # Overture's own integration for it isn't ready yet
 
 SKIP_PLATFORMS = ("mobile_app", "forecast_solar", "solcast_solar", "sun", "met", "bom")
 POWER_UNITS = ("W", "kW", "MW")
@@ -32,7 +33,7 @@ ENERGY_UNITS = ("Wh", "kWh", "MWh")
 SOLAR_PLATFORMS = (
     "enphase_envoy", "fronius", "solaredge", "solaredge_modbus", "sma", "goodwe", "growatt_server",
     "solax", "sungrow", "huawei_solar", "sigen", "sigenergy", "solarman", "foxess", "alphaess",
-    "apsystems", "victron",
+    "apsystems", "victron", "foxess_modbus", "sigenergy_local_modbus",
 )
 BATTERY_PLATFORMS = ("powerwall", "tesla_fleet", "teslemetry", "sigen", "sigenergy", "alphaess")
 EV_PLATFORMS = (
@@ -50,7 +51,7 @@ POOL_WORDS = ("pool", "_spa", ".spa", "spa_")
 class Brand:
     name: str
     source: str
-    integration: str | None = None  # the Home Assistant domain, for a built-in integration
+    integration: str | None = None  # the Home Assistant domain, once the integration is there
     note: str = ""
 
     def as_dict(self) -> dict[str, Any]:
@@ -78,18 +79,20 @@ CATEGORIES: tuple[Category, ...] = (
         preset="Setup Solar / Battery",
         question="Do you have solar panels or a home battery? If so, what brand is the inverter, and the battery?",
         brands=(
-            Brand("Enphase", BUILT_IN, "enphase_envoy", "Local, through the Envoy gateway on the home network."),
+            # The trial homes' brands come first
+            Brand("Sigenergy", MARKETPLACE, "sigen", "Search 'Sigenergy ESS' in Settings > Marketplace; local, through the inverter's Modbus."),
             Brand("Fronius", BUILT_IN, "fronius", "Local; Solar API must be switched on in the inverter."),
+            Brand("FoxESS", MARKETPLACE, "foxess_modbus", "Search 'FoxESS - Modbus' in Settings > Marketplace; local, needs the inverter's IP or a Modbus adaptor."),
+            Brand("Huawei (including iStore solar and batteries)", MARKETPLACE, "huawei_solar", "Search 'Huawei Solar' in Settings > Marketplace; local, through the inverter's Wi-Fi dongle."),
+            Brand("Growatt", BUILT_IN, "growatt_server", "Cloud; signs in with the Growatt app account."),
+            Brand("GoodWe", BUILT_IN, "goodwe", "Local; the inverter's IP address."),
             Brand("Tesla Powerwall", BUILT_IN, "powerwall", "Local gateway; needs the gateway password from its sticker."),
             Brand("Tesla Powerwall (Tesla account)", BUILT_IN, "tesla_fleet", "Cloud; signs in with the Tesla account."),
+            Brand("Enphase", BUILT_IN, "enphase_envoy", "Local, through the Envoy gateway on the home network."),
             Brand("SolarEdge", BUILT_IN, "solaredge", "Cloud; needs a site ID and API key from the monitoring portal."),
             Brand("SMA", BUILT_IN, "sma"),
-            Brand("GoodWe", BUILT_IN, "goodwe"),
-            Brand("Growatt", BUILT_IN, "growatt_server", "Cloud; signs in with the Growatt app account."),
             Brand("SolaX", BUILT_IN, "solax"),
             Brand("Sungrow", MARKETPLACE, note="Search 'Sungrow' in Settings > Marketplace (Modbus, local)."),
-            Brand("Sigenergy", MARKETPLACE, note="Search 'Sigenergy' in Settings > Marketplace."),
-            Brand("Huawei", MARKETPLACE, note="Search 'Huawei Solar' in Settings > Marketplace."),
             Brand("Alpha ESS", MARKETPLACE, note="Search 'Alpha ESS' in Settings > Marketplace."),
         ),
     ),
@@ -99,8 +102,21 @@ CATEGORIES: tuple[Category, ...] = (
         preset="Setup EV charger",
         question="Do you have an electric car? If so, what brand is the charger it plugs into at home?",
         brands=(
+            Brand(
+                "Tesla car (Tesla Fleet)",
+                BUILT_IN,
+                "tesla_fleet",
+                "Cloud; controls charging through the car. Needs a Tesla developer app and sign-in, which is fiddly: go one step at a time.",
+            ),
+            Brand(
+                "EVCM (EV Charging Manager)",
+                MARKETPLACE,
+                "evcm",
+                "Search 'EVCM' in Settings > Marketplace. Not a charger integration: it runs a charger that is already "
+                "set up (needs its power, status, cable, enable switch, lock and current entities) on spare solar.",
+            ),
             Brand("Tesla Wall Connector", BUILT_IN, "tesla_wall_connector", "Local; reads the charger, the car does the controlling."),
-            Brand("Tesla car", BUILT_IN, "teslemetry", "The car's own integration can start, stop and set the charge rate."),
+            Brand("Tesla car (Teslemetry)", BUILT_IN, "teslemetry", "Paid service that makes the Tesla sign-in simpler."),
             Brand("Wallbox", BUILT_IN, "wallbox", "Cloud; signs in with the Wallbox app account."),
             Brand("Easee", BUILT_IN, "easee"),
             Brand("Ohme", BUILT_IN, "ohme"),
@@ -117,8 +133,21 @@ CATEGORIES: tuple[Category, ...] = (
         preset="Setup air conditioning",
         question="Do you have air conditioning that isn't showing here? What brand is it, or what controller is on the wall?",
         brands=(
-            Brand("AirTouch 5", BUILT_IN, "airtouch5", "Local; the AirTouch wall tablet on the home network."),
-            Brand("AirTouch 4", BUILT_IN, "airtouch4"),
+            Brand("iZone", BUILT_IN, "izone", "Local; Home Assistant usually finds it by itself, so check the setup list first."),
+            Brand(
+                "AirTouch 4 or 5",
+                MARKETPLACE,
+                "airtouch",
+                "Search 'Polyaire AirTouch' in Settings > Marketplace; local, the AirTouch wall tablet on the home "
+                "network. Use it rather than Home Assistant's built-in AirTouch 4 and 5 integrations.",
+            ),
+            Brand(
+                "AirTouch 2 or 3",
+                COMING_SOON,
+                "airtouch_legacy",
+                "Overture's own AirTouch 2 & 3 integration is still being built. Tell the person it's coming and leave "
+                "their aircon for now.",
+            ),
             Brand("Advantage Air (MyAir, e-zone)", BUILT_IN, "advantage_air", "Local; the wall tablet's IP address."),
             Brand("Daikin", BUILT_IN, "daikin", "Local; the unit's Wi-Fi adaptor IP address."),
             Brand("Mitsubishi Electric", BUILT_IN, "melcloud", "Cloud; signs in with the MELCloud app account."),

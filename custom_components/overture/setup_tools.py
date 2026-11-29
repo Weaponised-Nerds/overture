@@ -62,7 +62,7 @@ SETUP_PROMPT = (
     "Settings > Marketplace and to come back once it's downloaded and Home Assistant has "
     "restarted, then start it the same way; for a heat pump with no integration, explain it "
     "needs an electrician to fit a smart switch on its circuit, and check overture_list_entities "
-    "for one already there. If starting an integration fails, it is probably a Marketplace one. When the brand only connects through the maker's cloud with the person's app login, never take that login in the chat: send them to Settings > Devices & services > Add integration, search the brand and type it there themselves. "
+    "for one already there. If starting an integration fails, it is probably a Marketplace one. A Marketplace brand names its integration once downloaded, so start it the same way. A 'coming_soon' brand isn't supported yet: say so and move on. When the brand only connects through the maker's cloud with the person's app login, never take that login in the chat: send them to Settings > Devices & services > Add integration, search the brand and type it there themselves. "
     "For a heat pump, always ask whether it heats hot water storage or the pool. Once the new "
     "equipment shows up, name, place and assign it as above. The person can also pick a preset "
     "in the drawer: 'Setup Solar / Battery', 'Setup EV charger', 'Setup air conditioning' or "
