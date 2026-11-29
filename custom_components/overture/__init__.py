@@ -164,6 +164,7 @@ async def async_setup(hass: Any, config: dict[str, Any]) -> bool:
     _safe_async_create_task(hass, subscriber.async_start())
 
     await _async_start_setup_agent(hass)
+    _async_start_marketplace_link(hass)
 
     # `overture:` in configuration.yaml (as the image writes it) gets a config entry, so the
     # entities and the punch list load without anyone opening the integrations page
@@ -189,6 +190,18 @@ async def _async_start_setup_agent(hass: Any) -> None:
     hass.data.setdefault(DOMAIN, {})["setup_agent"] = agent
     if agent is not None:
         agent.async_start()
+
+
+def _async_start_marketplace_link(hass: Any) -> None:
+    """List Overture in the Marketplace as installed, so nobody adds it by hand (once per run)."""
+    if "marketplace_link_unsub" in hass.data.get(DOMAIN, {}) or not hasattr(hass, "auth"):
+        return
+    try:
+        from . import marketplace_link
+    except ImportError:  # outside Home Assistant
+        return
+    agent = hass.data.get(DOMAIN, {}).get("setup_agent")
+    marketplace_link.async_start(hass, agent.async_homeowner_user_ids if agent else None)
 
 
 def _async_register_setup_tools(hass: Any) -> None:

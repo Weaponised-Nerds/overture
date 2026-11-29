@@ -5,8 +5,9 @@ From Home Assistant 2026.11 the built-in Marketplace (which replaced HACS) updat
 community integrations. An image or starter backup puts Overture in custom_components
 directly, so the Marketplace doesn't know about it until someone adds it there. Until
 then Overture fetches its own public release zip from GitHub, checks it, and swaps it
-into custom_components. Once the Marketplace tracks Overture, Overture stands down so
-the two never fight over the same folder. New files only take effect on a restart, which
+into custom_components. Once the Marketplace tracks Overture (marketplace_link.py lists it
+there by itself), installs go through the Marketplace's update entity so the two never
+fight over the same folder. New files only take effect on a restart, which
 the setup assistant asks the person about first.
 """
 
@@ -82,13 +83,18 @@ async def async_check(hass: HomeAssistant, name: str) -> dict[str, Any]:
         raise UpdateError(f"Overture can only update {', '.join(COMPONENTS)}.")
     if entity_id := marketplace_entity_id(hass, name):
         installed = await hass.async_add_executor_job(installed_version, hass, name)
-        return {
+        status: dict[str, Any] = {
             "component": name,
             "installed": installed,
             "managed_by": "marketplace",
             "update_entity": entity_id,
             "message": "The Marketplace keeps this up to date: Settings > Updates.",
         }
+        if (state := hass.states.get(entity_id)) is not None:
+            latest = str(state.attributes.get("latest_version") or "")
+            status["latest"] = latest
+            status["update_available"] = state.state == "on"
+        return status
     session = async_get_clientsession(hass)
     try:
         async with session.get(
@@ -116,9 +122,10 @@ async def async_install(hass: HomeAssistant, name: str, tag: str | None = None) 
     """Download and install a release. Returns whether a restart is needed."""
     if name not in COMPONENTS:
         raise UpdateError(f"Overture can only update {', '.join(COMPONENTS)}.")
-    if marketplace_entity_id(hass, name):
-        # Swapping files under the Marketplace would leave it with the wrong version on record
-        raise UpdateError("The Marketplace keeps Overture up to date. Update it from Settings > Updates.")
+    if entity_id := marketplace_entity_id(hass, name):
+        # Swapping files under the Marketplace would leave it with the wrong version on
+        # record, so the Marketplace installs it
+        return await _async_install_through_marketplace(hass, name, entity_id, tag)
     if tag is None:
         tag = (await async_check(hass, name))["latest"]
     spec = COMPONENTS[name]
@@ -136,6 +143,32 @@ async def async_install(hass: HomeAssistant, name: str, tag: str | None = None) 
     version = await hass.async_add_executor_job(_swap_in, data, spec["zip_dir"], name, target)
     _LOGGER.info("Overture installed %s %s", name, version)
     return {"component": name, "installed": version, "restart_needed": is_running(hass, name)}
+
+
+async def _async_install_through_marketplace(
+    hass: HomeAssistant, name: str, entity_id: str, tag: str | None
+) -> dict[str, Any]:
+    state = hass.states.get(entity_id)
+    if state is None or state.state == "unavailable":
+        raise UpdateError("The Marketplace isn't ready yet. Try again in a minute.")
+    if tag is None and state.state != "on":
+        installed = await hass.async_add_executor_job(installed_version, hass, name)
+        return {"component": name, "installed": installed, "restart_needed": False, "up_to_date": True}
+    data: dict[str, Any] = {"entity_id": entity_id}
+    if tag:
+        data["version"] = tag
+    try:
+        await hass.services.async_call("update", "install", data, blocking=True)
+    except Exception as err:  # the Marketplace explains why in plain words
+        raise UpdateError(f"The Marketplace couldn't install it: {err}") from err
+    installed = await hass.async_add_executor_job(installed_version, hass, name)
+    _LOGGER.info("The Marketplace installed %s %s", name, installed)
+    return {
+        "component": name,
+        "installed": installed,
+        "restart_needed": is_running(hass, name),
+        "managed_by": "marketplace",
+    }
 
 
 def _swap_in(data: bytes, zip_dir: str, name: str, target: Path) -> str:

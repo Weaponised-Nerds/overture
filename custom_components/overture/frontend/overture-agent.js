@@ -218,6 +218,9 @@ class OrchestraAgentChat extends HTMLElement {
       <p>This box is still signed in with the shared Overture setup account. Create your own login now.
         After that, the shared account is locked and you'll sign in as yourself. Your password stays in
         Home Assistant: the assistant never sees it.</p>
+      <p>Creating your login also turns on Home Assistant's Marketplace for you, so Overture can keep
+        itself up to date. Other add-ons in the Marketplace are made by the community, not checked by
+        Home Assistant, so only install ones you trust.</p>
       <label>Your name<input name="name" autocomplete="name" required></label>
       <label>Username<input name="username" autocomplete="username" autocapitalize="none" required></label>
       <label>Password (at least 8 characters)<input name="password" type="password" autocomplete="new-password" minlength="8" required></label>

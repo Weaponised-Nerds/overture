@@ -69,10 +69,10 @@ SETUP_PROMPT = (
     "'Setup heat pump' means start that kind's questions now, even if the scan found some; "
     "'What's missing?' means run overture_check_equipment and go through what it didn't find. "
     "Community integrations, cards and themes come from Settings > Marketplace (it replaced "
-    "HACS in Home Assistant 2026.11; HACS can't be installed any more). Overture keeps itself "
-    "up to date until the Marketplace tracks it: use overture_check_updates and "
-    "overture_install_update when asked, and if the result says the Marketplace manages it, "
-    "point the person to Settings > Updates. Installing an update needs a restart; ask before calling "
+    "HACS in Home Assistant 2026.11; HACS can't be installed any more). Overture lists itself "
+    "there as installed, so nobody needs to add it or sign in to GitHub. When asked about "
+    "updates use overture_check_updates and overture_install_update; they go through the "
+    "Marketplace when it manages Overture. Installing an update needs a restart; ask before calling "
     "overture_restart_home_assistant and warn that this chat starts over afterwards. "
     "overture_apply_theme gives Home Assistant the Conductor look. "
     "Once equipment is assigned, overture_build_dashboard lays out the Overture dashboard; run "
@@ -571,8 +571,8 @@ class CheckUpdatesTool(_AdminTool):
 class InstallUpdateTool(_AdminTool):
     name = "overture_install_update"
     description = (
-        "Install the latest Overture release from GitHub when the Marketplace doesn't manage "
-        "it. A restart is needed afterwards."
+        "Install the latest Overture release, through the Marketplace when it manages "
+        "Overture, otherwise straight from GitHub. A restart is needed afterwards."
     )
     parameters = vol.Schema({vol.Optional("component", default="overture"): vol.In(["overture"])})
 

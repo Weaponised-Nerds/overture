@@ -402,13 +402,14 @@ class OrchestraSetupAgent:
         await self._plan_store.async_save(self.plan)
         return created
 
-    async def _async_add_login(self, provider: Any, name: str, username: str, password: str, admin: bool) -> None:
+    async def _async_add_login(self, provider: Any, name: str, username: str, password: str, admin: bool) -> Any:
         await provider.async_add_auth(username, password)
         group = "system-admin" if admin else "system-users"
         user = await self.hass.auth.async_create_user(name, group_ids=[group])
         credentials = await provider.async_get_or_create_credentials({"username": username})
         await self.hass.auth.async_link_user(user, credentials)
         await self._async_create_person(user.name, user.id)
+        return user
 
     # ------------------------------------------------------------------ claiming the box
 
@@ -441,10 +442,15 @@ class OrchestraSetupAgent:
             if provider is None:
                 raise ClaimError("Home Assistant's login service isn't ready yet. Try again in a minute.")
             try:
-                await self._async_add_login(provider, name, username, password, admin=True)
+                user = await self._async_add_login(provider, name, username, password, admin=True)
             except Exception as err:
                 _LOGGER.info("Overture could not add login %s: %s", username, err)
                 raise ClaimError("That username is taken. Choose another one.") from err
+            # The claim form carries the Marketplace's notice about community add-ons, so
+            # the homeowner doesn't have to accept it again before Overture can update
+            from .marketplace_link import accept_warning
+
+            accept_warning(self.hass, user.id)
             self.state["logins_created"] = [username]
             self.state["claimed_at"] = time.time()
             await self.async_retire_agent_credentials()
@@ -464,6 +470,17 @@ class OrchestraSetupAgent:
         for token in list(agent.refresh_tokens.values()):
             if token.token_type == TOKEN_TYPE_NORMAL:
                 self.hass.auth.async_remove_refresh_token(token)
+
+    async def async_homeowner_user_ids(self) -> list[str]:
+        """The Home Assistant user ids of the logins made on the claim form."""
+        usernames = set(self.state.get("logins_created") or [])
+        if not usernames:
+            return []
+        return [
+            user.id
+            for user in await self.hass.auth.async_get_users()
+            if user.is_active and any(c.data.get("username") in usernames for c in user.credentials)
+        ]
 
     async def _async_agent_user(self) -> Any:
         for user in await self.hass.auth.async_get_users():
