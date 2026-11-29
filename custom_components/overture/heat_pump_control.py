@@ -1,7 +1,11 @@
 """
 Heat pump control held by the Overture integration (`overture.apply_heat_pump`).
 
-The heat pump blueprint calls this whenever the heat pump directive changes. Energy
+The heat pump blueprint calls this only when the heat pump's phase changes (Boost,
+Coast or Normal, the `phase` attribute of the target sensor) and when the automation is
+saved. After a restart Overture re-applies the current phase itself once Conductor has
+reported, so an event that ended while Home Assistant was down is still put back,
+without the automation firing. Energy
 Soak switches the heat pump on (and, for a water heater, sets the soak target), Load
 Shed switches it off, and back on Normal it returns to exactly what it was doing
 before: on or off, and its previous temperature and operation mode. Conductor only sends
@@ -22,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import timedelta
 from typing import Any
 
 try:
@@ -38,6 +43,12 @@ STORAGE_KEY = f"{DOMAIN}.heat_pump"
 STORAGE_VERSION = 1
 DEFAULT_TARGET_SENSOR = "sensor.overture_heat_pump_target_temp"
 UNAVAILABLE_STATES = ("unavailable", "unknown")
+# After a restart, give Conductor a moment to send its first frame before re-applying
+STARTUP_DELAY = timedelta(minutes=2)
+
+
+# How each phase reads on the target sensor's `phase` attribute
+HEAT_PUMP_PHASES = {"soak": "Boost", "shed": "Coast", "normal": "Normal"}
 
 
 def directive_phase(attrs: dict[str, Any]) -> str:
@@ -73,9 +84,9 @@ def match_operation_mode(mode: str | None, attrs: dict[str, Any]) -> str | None:
     return next((m for m in modes if str(m).lower() == mode.lower()), None)
 
 
-def preset_temperature(call: Any, key: str) -> float | None:
+def preset_temperature(opts: dict[str, Any], key: str) -> float | None:
     """A fixed temperature from the automation; 0 or empty means not set."""
-    value = _as_float(call.data.get(key))
+    value = _as_float(opts.get(key))
     return value if value else None
 
 
@@ -122,13 +133,55 @@ class HeatPumpController:
         self.hass = hass
         self._store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         self._held: dict[str, dict[str, Any]] = {}
+        # Each automation's last call, by automation entity, to re-apply after a restart
+        self._calls: dict[str, dict[str, Any]] = {}
         self._lock = asyncio.Lock()
 
     async def async_load(self) -> None:
-        self._held = await self._store.async_load() or {}
+        stored = await self._store.async_load() or {}
+        if "held" in stored and "calls" in stored:
+            self._held, self._calls = stored["held"], stored["calls"]
+        else:  # saved before calls were remembered
+            self._held = stored
 
-    async def async_apply(self, call: Any) -> dict[str, Any]:
-        sensor = call.data.get("target_sensor", DEFAULT_TARGET_SENSOR)
+    def _save(self) -> None:
+        self._store.async_delay_save(lambda: {"held": self._held, "calls": self._calls}, 1)
+
+    async def async_handle_call(self, call: Any) -> dict[str, Any]:
+        """The service: an automation run, i.e. the phase changed or it was saved."""
+        opts = dict(call.data)
+        automation = opts.pop("automation", None)
+        result = await self.async_apply(opts, call.context)
+        if automation:
+            self._calls[automation] = {
+                k: list(v) if isinstance(v, (list, tuple)) else v for k, v in opts.items()
+            }
+            self._save()
+        return result
+
+    def async_resume(self) -> None:
+        """After a restart, re-apply each automation's current phase once Conductor has reported."""
+        from homeassistant.helpers.event import async_call_later
+
+        async def _resume(_now: Any) -> None:
+            for automation, opts in list(self._calls.items()):
+                state = self.hass.states.get(automation)
+                if state is None:  # automation deleted: it no longer drives this heat pump
+                    self._calls.pop(automation, None)
+                    self._save()
+                    continue
+                if state.state != "on":
+                    continue
+                try:
+                    await self.async_apply(opts, None)
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning("Overture heat pump resume for %s failed: %s", automation, err)
+
+        if self._calls:
+            async_call_later(self.hass, STARTUP_DELAY, _resume)
+
+    async def async_apply(self, opts: dict[str, Any], context: Any) -> dict[str, Any]:
+        sensor = opts.get("target_sensor", DEFAULT_TARGET_SENSOR)
         target_state = self.hass.states.get(sensor)
         if target_state is None or target_state.state in UNAVAILABLE_STATES:
             return {"skipped": f"{sensor} is {target_state.state if target_state else 'missing'}"}
@@ -136,18 +189,20 @@ class HeatPumpController:
         # Conductor only says Boost, Coast or Normal: the temperatures are this heat pump's
         # own (a pool heat pump and a hot water tank want very different ones). No Boost
         # setpoint set means switch on and leave its setpoint alone
-        soak_temperature = preset_temperature(call, "boost_temperature")
+        soak_temperature = preset_temperature(opts, "boost_temperature")
 
-        switches = call.data.get("power_switch", [])
+        switches = opts.get("power_switch", [])
         results: dict[str, Any] = {}
         async with self._lock:
-            for entity_id in call.data.get("entity_id", []):
+            for entity_id in opts.get("entity_id", []):
                 results[entity_id] = await self._async_apply_one(
-                    entity_id, phase, soak_temperature, call, setpoint_only=bool(switches)
+                    entity_id, phase, soak_temperature, opts, context, setpoint_only=bool(switches)
                 )
             for entity_id in switches:
-                results[entity_id] = await self._async_apply_one(entity_id, phase, None, call, power_only=True)
-            self._store.async_delay_save(lambda: self._held, 1)
+                results[entity_id] = await self._async_apply_one(
+                    entity_id, phase, None, opts, context, power_only=True
+                )
+            self._save()
         return results
 
     async def _async_apply_one(
@@ -155,7 +210,8 @@ class HeatPumpController:
         entity_id: str,
         phase: str,
         soak_temperature: float | None,
-        call: Any,
+        opts: dict[str, Any],
+        context: Any,
         *,
         setpoint_only: bool = False,
         power_only: bool = False,
@@ -183,7 +239,7 @@ class HeatPumpController:
         if phase == "shed" and domain in ("water_heater", "climate"):
             # Coast setpoint first, so it is what the unit holds while switched off
             try:
-                result.update(await self._async_coast(entity_id, domain, call))
+                result.update(await self._async_coast(entity_id, domain, opts, context))
             except Exception as err:  # noqa: BLE001
                 result["error"] = str(err)
         if apply is None:
@@ -193,18 +249,18 @@ class HeatPumpController:
         _LOGGER.info("Overture heat pump %s: %s", entity_id, result)
         try:
             if phase == "soak":
-                result.update(await self._async_soak(entity_id, domain, soak_temperature, call, setpoint_only))
+                result.update(await self._async_soak(entity_id, domain, soak_temperature, opts, context, setpoint_only))
             elif phase == "shed":
-                await self._async_call(domain if domain != "switch" else "homeassistant", "turn_off", entity_id, {}, call)
+                await self._async_call(domain if domain != "switch" else "homeassistant", "turn_off", entity_id, {}, context)
             else:
-                await self._async_restore(entity_id, domain, apply, call, setpoint_only)
+                await self._async_restore(entity_id, domain, apply, opts, context, setpoint_only)
         except Exception as err:  # noqa: BLE001 - one unit failing mustn't stop the rest
             _LOGGER.warning("Overture heat pump %s: %s failed: %s", entity_id, reason, err)
             result["error"] = str(err)
         return result
 
     async def _async_soak(
-        self, entity_id: str, domain: str, temperature: float | None, call: Any, setpoint_only: bool
+        self, entity_id: str, domain: str, temperature: float | None, opts: dict[str, Any], context: Any, setpoint_only: bool
     ) -> dict[str, Any]:
         """Switch on and set the soak target; returns notes for the trace."""
         notes: dict[str, Any] = {}
@@ -214,93 +270,93 @@ class HeatPumpController:
             data: dict[str, Any] = {}
             if temperature is not None:
                 data["temperature"] = temperature
-            boost = call.data.get("boost_operation_mode")
+            boost = opts.get("boost_operation_mode")
             mode = match_operation_mode(boost, state.attributes)
             if mode:
                 data["operation_mode"] = mode
             elif boost:
                 notes["operation_mode"] = f"{boost} isn't one of {state.attributes.get('operation_list')}"
             if not mode and not setpoint_only and state.state == "off":
-                await self._async_call("water_heater", "turn_on", entity_id, {}, call)
+                await self._async_call("water_heater", "turn_on", entity_id, {}, context)
             if "temperature" in data:
-                await self._async_call("water_heater", "set_temperature", entity_id, data, call)
+                await self._async_call("water_heater", "set_temperature", entity_id, data, context)
             elif data:
-                await self._async_call("water_heater", "set_operation_mode", entity_id, data, call)
+                await self._async_call("water_heater", "set_operation_mode", entity_id, data, context)
         elif domain == "climate":
             if not setpoint_only and state.state == "off":
-                await self._async_call("climate", "turn_on", entity_id, {}, call)
+                await self._async_call("climate", "turn_on", entity_id, {}, context)
             if temperature is not None:
-                await self._async_call("climate", "set_temperature", entity_id, {"temperature": temperature}, call)
+                await self._async_call("climate", "set_temperature", entity_id, {"temperature": temperature}, context)
         else:
-            await self._async_call("homeassistant", "turn_on", entity_id, {}, call)
+            await self._async_call("homeassistant", "turn_on", entity_id, {}, context)
         return notes
 
-    async def _async_coast(self, entity_id: str, domain: str, call: Any) -> dict[str, Any]:
+    async def _async_coast(self, entity_id: str, domain: str, opts: dict[str, Any], context: Any) -> dict[str, Any]:
         state = self.hass.states.get(entity_id)
-        temperature = clamp_temperature(preset_temperature(call, "coast_temperature"), state.attributes)
+        temperature = clamp_temperature(preset_temperature(opts, "coast_temperature"), state.attributes)
         data: dict[str, Any] = {}
         if temperature is not None:
             data["temperature"] = temperature
-        coast = call.data.get("coast_operation_mode")
+        coast = opts.get("coast_operation_mode")
         mode = match_operation_mode(coast, state.attributes) if domain == "water_heater" else None
         if mode:
             data["operation_mode"] = mode
         if not data:
             return {}
         if "temperature" in data:
-            await self._async_call(domain, "set_temperature", entity_id, data, call)
+            await self._async_call(domain, "set_temperature", entity_id, data, context)
         else:
-            await self._async_call(domain, "set_operation_mode", entity_id, data, call)
+            await self._async_call(domain, "set_operation_mode", entity_id, data, context)
         return {"coast": data}
 
     async def _async_restore(
-        self, entity_id: str, domain: str, held: dict[str, Any], call: Any, setpoint_only: bool
+        self, entity_id: str, domain: str, held: dict[str, Any], opts: dict[str, Any], context: Any, setpoint_only: bool
     ) -> None:
         if domain == "water_heater":
             data = {k: held[k] for k in ("temperature", "operation_mode") if held.get(k) is not None}
             # Fixed Normal presets win over what was remembered
             state = self.hass.states.get(entity_id)
             attrs = state.attributes if state else {}
-            normal_temperature = clamp_temperature(preset_temperature(call, "normal_temperature"), attrs)
+            normal_temperature = clamp_temperature(preset_temperature(opts, "normal_temperature"), attrs)
             if normal_temperature is not None:
                 data["temperature"] = normal_temperature
-            mode = match_operation_mode(call.data.get("normal_operation_mode"), attrs)
+            mode = match_operation_mode(opts.get("normal_operation_mode"), attrs)
             if mode:
                 data["operation_mode"] = mode
             if setpoint_only:
                 if data:
                     service = "set_temperature" if "temperature" in data else "set_operation_mode"
-                    await self._async_call("water_heater", service, entity_id, data, call)
+                    await self._async_call("water_heater", service, entity_id, data, context)
             elif held["on"]:
                 if data.get("operation_mode") is None and self.hass.states.get(entity_id).state == "off":
-                    await self._async_call("water_heater", "turn_on", entity_id, {}, call)
+                    await self._async_call("water_heater", "turn_on", entity_id, {}, context)
                 if "temperature" in data:
-                    await self._async_call("water_heater", "set_temperature", entity_id, data, call)
+                    await self._async_call("water_heater", "set_temperature", entity_id, data, context)
                 elif "operation_mode" in data:
-                    await self._async_call("water_heater", "set_operation_mode", entity_id, data, call)
+                    await self._async_call("water_heater", "set_operation_mode", entity_id, data, context)
             else:
                 if "temperature" in data:
                     await self._async_call(
-                        "water_heater", "set_temperature", entity_id, {"temperature": data["temperature"]}, call
+                        "water_heater", "set_temperature", entity_id, {"temperature": data["temperature"]}, context
                     )
-                await self._async_call("water_heater", "turn_off", entity_id, {}, call)
+                await self._async_call("water_heater", "turn_off", entity_id, {}, context)
         elif domain == "climate":
             if not setpoint_only:
-                await self._async_call("climate", "set_hvac_mode", entity_id, {"hvac_mode": held["hvac_mode"]}, call)
+                await self._async_call("climate", "set_hvac_mode", entity_id, {"hvac_mode": held["hvac_mode"]}, context)
             state = self.hass.states.get(entity_id)
             temperature = clamp_temperature(
-                preset_temperature(call, "normal_temperature"), state.attributes if state else {}
+                preset_temperature(opts, "normal_temperature"), state.attributes if state else {}
             ) or held.get("temperature")
             if (held["on"] or setpoint_only) and temperature is not None:
-                await self._async_call("climate", "set_temperature", entity_id, {"temperature": temperature}, call)
+                await self._async_call("climate", "set_temperature", entity_id, {"temperature": temperature}, context)
         else:
-            await self._async_call("homeassistant", "turn_on" if held["on"] else "turn_off", entity_id, {}, call)
+            await self._async_call("homeassistant", "turn_on" if held["on"] else "turn_off", entity_id, {}, context)
 
     async def _async_call(
-        self, domain: str, service: str, entity_id: str, data: dict[str, Any], call: Any
+        self, domain: str, service: str, entity_id: str, data: dict[str, Any], context: Any
     ) -> None:
         await self.hass.services.async_call(
-            domain, service, {"entity_id": entity_id, **data}, blocking=True, context=call.context
+            domain, service, {"entity_id": entity_id, **data}, blocking=True, context=context
         )
 
 
@@ -323,9 +379,11 @@ async def async_setup_heat_pump_control(hass: Any) -> None:
     services.async_register(
         DOMAIN,
         SERVICE_APPLY_HEAT_PUMP,
-        controller.async_apply,
+        controller.async_handle_call,
         schema=vol.Schema(
             {
+                # The calling automation (`this.entity_id`), to re-apply after a restart
+                vol.Optional("automation"): vol.Any(None, cv.string),
                 vol.Optional("entity_id", default=[]): cv.entity_ids,
                 vol.Optional("power_switch", default=[]): cv.entity_ids,
                 vol.Optional("target_sensor", default=DEFAULT_TARGET_SENSOR): cv.entity_id,
@@ -339,3 +397,12 @@ async def async_setup_heat_pump_control(hass: Any) -> None:
         ),
         supports_response=SupportsResponse.OPTIONAL,
     )
+    hass.data.setdefault(DOMAIN, {})["heat_pump"] = controller
+    from homeassistant.core import callback
+    from homeassistant.helpers.start import async_at_started
+
+    @callback
+    def _resume(_hass: Any) -> None:
+        controller.async_resume()
+
+    async_at_started(hass, _resume)

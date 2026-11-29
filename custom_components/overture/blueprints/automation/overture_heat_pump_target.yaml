@@ -14,6 +14,11 @@ blueprint:
     the heat pump's own min/max.
 
 
+    The automation runs only when the phase changes (Boost, Coast or Normal) and when
+    it is saved, so its history stays calm. After a restart Overture re-applies the
+    current phase by itself.
+
+
     If the heat pump is switched on and off by a separate entity (a power switch),
     pick it below: the switch is then turned on and off, and the water heater only
     has its temperature and mode set.
@@ -92,24 +97,23 @@ max: 10
 max_exceeded: silent
 
 triggers:
-  # Any change in the soak setpoint, and every signal change
+  # Only the phase Conductor asks for: Boost (Energy Soak), Coast (Load Shed) or Normal.
+  # Conductor's own hot water target doesn't matter: the setpoints are set above
   - trigger: state
     entity_id: !input target_sensor
-    to: null
-  - trigger: state
-    entity_id: !input target_sensor
-    attribute: action
-  - trigger: state
-    entity_id: !input target_sensor
-    attribute: control_signal
-  - trigger: state
-    entity_id: !input target_sensor
-    attribute: run_now
-  # Saving this automation; pick up a signal that is already active
+    attribute: phase
+  # Saving this automation; pick up a phase that is already active
   - trigger: event
     event_type: automation_reloaded
-  - trigger: homeassistant
-    event: start
+
+conditions:
+  # Coming back from unavailable (a restart or reload) to Normal isn't a change of phase;
+  # Overture re-applies the phase itself after a restart
+  - condition: template
+    value_template: >-
+      {% set to = trigger.to_state.attributes.get('phase') if trigger.to_state else none %}
+      {% set from = trigger.from_state.attributes.get('phase') if trigger.from_state else none %}
+      {{ trigger.platform != 'state' or (to is not none and (from is not none or to != 'Normal')) }}
 
 variables:
   water_heater: !input water_heater
@@ -123,6 +127,8 @@ actions:
       entity_id: "{{ [water_heater] | reject('in', ['', none]) | list }}"
       power_switch: "{{ [power_switch] | reject('in', ['', none]) | list }}"
       target_sensor: !input target_sensor
+      # Lets Overture re-apply the phase by itself after a restart
+      automation: "{{ this.entity_id }}"
       boost_temperature: !input boost_temperature
       boost_operation_mode: !input boost_operation_mode
       coast_temperature: !input coast_temperature

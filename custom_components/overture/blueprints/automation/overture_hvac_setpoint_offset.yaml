@@ -15,8 +15,11 @@ blueprint:
     offset (1.5 then 2.0 on a 23 °C unit gives 24.5 then 25, never compounding), and an
     offset of 0 (normal schedule, outside this home's tranche, opt-out, or WAN fallback)
     restores it. A setpoint changed by hand mid-event becomes the new starting point.
-    The drift is applied as soon as the automation is saved, at startup, and checked
-    every 5 minutes, so an offset that was already active is picked up.
+    The automation runs only when Conductor's signal changes (the offset or the A/C
+    dispatch mode) and when it is saved, so its history stays calm. While an event is
+    running Overture itself re-checks the units every 5 minutes (a unit switched on
+    mid-event, a setpoint a cloud unit didn't take, the home emptying for pre-cool), and
+    picks those checks back up after a restart, without adding to this history.
   domain: automation
   author: Weaponised Nerds
   homeassistant:
@@ -76,20 +79,25 @@ max: 10
 max_exceeded: silent
 
 triggers:
+  # Conductor's signal for the A/C: the offset, or the dispatch mode it comes with
   - trigger: state
     entity_id: !input offset_sensor
-    to: null
-  # HVAC mode changes, e.g. the unit being switched on during an active drift
+    not_to: [unavailable, unknown]
+    id: offset
   - trigger: state
-    entity_id: !input climate_entity
-    to: null
+    entity_id: !input offset_sensor
+    attribute: dispatch_mode
+    id: dispatch_mode
   # Saving this automation reloads automations; pick up an offset that is already active
   - trigger: event
     event_type: automation_reloaded
-  - trigger: homeassistant
-    event: start
-  - trigger: time_pattern
-    minutes: /5
+
+conditions:
+  # The offset and dispatch mode usually change together: run (and show in the history) once
+  - condition: template
+    value_template: >-
+      {{ trigger.id != 'dispatch_mode' or trigger.from_state is none
+         or trigger.from_state.state == trigger.to_state.state }}
 
 actions:
   # The response (offset, setpoints and the reason for what was done) shows in the trace
@@ -98,6 +106,8 @@ actions:
     data:
       entity_id: !input climate_entity
       offset_sensor: !input offset_sensor
+      # Lets Overture follow up on this automation's units by itself during an event
+      automation: "{{ this.entity_id }}"
       skip_when_off: !input skip_when_off
       turn_on_for_pre: !input turn_on_for_pre
       invert_shed_when_heating: !input invert_shed_when_heating

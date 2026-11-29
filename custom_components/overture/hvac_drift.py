@@ -1,8 +1,12 @@
 """
 HVAC setpoint drift held by the Overture integration (`overture.apply_hvac_offset`).
 
-The HVAC blueprint calls this on every offset change, A/C mode change, automation save,
-HA start and every few minutes. Overture remembers each A/C's starting setpoint and
+The HVAC blueprint calls this only when the Conductor signal changes (the offset or the
+dispatch mode) and when the automation is saved, so its history shows one entry per
+signal change. While an event is running Overture checks the units itself every few
+minutes (a unit switched on mid-event, a setpoint a cloud unit didn't take, the home
+emptying for pre-cool), and after a restart it resumes those checks, without the
+automation firing. Overture remembers each A/C's starting setpoint and
 the target it last set, so each call is idempotent: it sets starting setpoint + current
 offset, never compounding, and restores the starting setpoint when the offset is 0.
 A setpoint changed by hand mid-drift becomes the new starting point.
@@ -18,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import timedelta
 from typing import Any
 
 try:
@@ -32,6 +37,15 @@ STORAGE_KEY = f"{DOMAIN}.hvac_drift"
 STORAGE_VERSION = 1
 DEFAULT_OFFSET_SENSOR = "sensor.overture_hvac_setpoint_offset"
 UNAVAILABLE_STATES = ("unavailable", "unknown")
+# While an event runs, units are re-checked this often (by Overture, not the automation)
+FOLLOW_UP = timedelta(minutes=5)
+# After a restart, give Conductor a moment to send its first frame before resuming
+STARTUP_DELAY = timedelta(minutes=2)
+# The automation's own settings are remembered so the follow-ups use them
+REMEMBERED_FIELDS = (
+    "entity_id", "offset_sensor", "invert_shed_when_heating", "skip_when_off",
+    "turn_on_for_pre", "only_when_away",
+)
 
 
 def _as_float(value: Any, default: float | None = None) -> float | None:
@@ -192,17 +206,89 @@ class HvacDriftController:
         self._store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         self._held: dict[str, dict[str, float]] = {}
         self._modes: dict[str, dict[str, Any]] = {}
+        # Each automation's last call, by automation entity, for Overture's own follow-ups
+        self._calls: dict[str, dict[str, Any]] = {}
+        self._timers: dict[str, Any] = {}
         self._lock = asyncio.Lock()
 
     async def async_load(self) -> None:
         data = await self._store.async_load() or {}
         if "drift" in data:
             self._held, self._modes = data["drift"], data.get("modes", {})
+            self._calls = data.get("calls", {})
         else:  # saved before modes were held
             self._held = data
 
-    async def async_apply(self, call: Any) -> dict[str, Any]:
-        offset_sensor = call.data.get("offset_sensor", DEFAULT_OFFSET_SENSOR)
+    def _save(self) -> None:
+        self._store.async_delay_save(
+            lambda: {"drift": self._held, "modes": self._modes, "calls": self._calls}, 1
+        )
+
+    async def async_handle_call(self, call: Any) -> dict[str, Any]:
+        """The service: an automation run, i.e. the Conductor signal changed or it was saved."""
+        data = dict(call.data)
+        automation = data.pop("automation", None)
+        result = await self.async_apply(data, call.context)
+        if automation:
+            self._calls[automation] = {
+                k: list(v) if isinstance(v, (list, tuple)) else v
+                for k, v in data.items() if k in REMEMBERED_FIELDS
+            }
+            self._schedule_follow_up(automation, data)
+            self._save()
+        return result
+
+    def _event_active(self, data: dict[str, Any]) -> bool:
+        state = self.hass.states.get(data.get("offset_sensor", DEFAULT_OFFSET_SENSOR))
+        return abs(_as_float(state.state if state else None, 0.0) or 0.0) >= 0.05
+
+    def _schedule_follow_up(
+        self, automation: str, data: dict[str, Any], delay: timedelta = FOLLOW_UP
+    ) -> None:
+        """Re-check this automation's units in a while, but only while an event runs."""
+        from homeassistant.helpers.event import async_call_later
+
+        cancel = self._timers.pop(automation, None)
+        if cancel:
+            cancel()
+        if delay is FOLLOW_UP and not self._event_active(data):
+            return
+
+        async def _follow_up(_now: Any) -> None:
+            self._timers.pop(automation, None)
+            await self._async_follow_up(automation)
+
+        self._timers[automation] = async_call_later(self.hass, delay, _follow_up)
+
+    async def _async_follow_up(self, automation: str) -> None:
+        data = self._calls.get(automation)
+        if data is None:
+            return
+        state = self.hass.states.get(automation)
+        if state is None or state.state != "on":
+            # Automation deleted or switched off: it no longer drives these units
+            if state is None:
+                self._calls.pop(automation, None)
+                self._save()
+            return
+        try:
+            await self.async_apply(data, None)
+        except Exception as err:  # noqa: BLE001 - a failed check mustn't stop the next one
+            _LOGGER.warning("Overture HVAC follow-up for %s failed: %s", automation, err)
+        self._schedule_follow_up(automation, data)
+
+    def async_resume(self) -> None:
+        """After a restart, pick the follow-ups back up for events still running."""
+        for automation, data in self._calls.items():
+            self._schedule_follow_up(automation, data, STARTUP_DELAY)
+
+    def async_stop(self) -> None:
+        for cancel in self._timers.values():
+            cancel()
+        self._timers.clear()
+
+    async def async_apply(self, data: dict[str, Any], context: Any) -> dict[str, Any]:
+        offset_sensor = data.get("offset_sensor", DEFAULT_OFFSET_SENSOR)
         offset_state = self.hass.states.get(offset_sensor)
         if offset_state is None or offset_state.state in UNAVAILABLE_STATES:
             _LOGGER.info("Overture HVAC drift skipped: %s is %s", offset_sensor,
@@ -215,15 +301,15 @@ class HvacDriftController:
 
         results: dict[str, Any] = {}
         async with self._lock:
-            for entity_id in call.data["entity_id"]:
+            for entity_id in data["entity_id"]:
                 results[entity_id] = await self._async_apply_one(
-                    entity_id, offset, offset_state.attributes, call
+                    entity_id, offset, offset_state.attributes, data, context
                 )
-            self._store.async_delay_save(lambda: {"drift": self._held, "modes": self._modes}, 1)
+            self._save()
         return results
 
     async def _async_apply_one(
-        self, entity_id: str, offset: float, offset_attrs: Any, call: Any
+        self, entity_id: str, offset: float, offset_attrs: Any, data: dict[str, Any], context: Any
     ) -> dict[str, Any]:
         climate = self.hass.states.get(entity_id)
         if climate is None:
@@ -233,7 +319,7 @@ class HvacDriftController:
         dispatch_mode = offset_attrs.get("dispatch_mode")
         pre = dispatch_mode in PRE_MODES and abs(offset) >= 0.05
         away = True
-        if pre and call.data.get("only_when_away", True):
+        if pre and data.get("only_when_away", True):
             from .occupancy import home_is_empty
 
             away = home_is_empty(self.hass)
@@ -243,7 +329,7 @@ class HvacDriftController:
             hvac_modes=attrs.get("hvac_modes"),
             offset=offset,
             dispatch_mode=dispatch_mode,
-            turn_on_for_pre=call.data.get("turn_on_for_pre", True) and away,
+            turn_on_for_pre=data.get("turn_on_for_pre", True) and away,
         )
         if pre and "set" not in (mode_held or {}):
             # Pre-conditioning only drives units Overture switched on in an empty home; one
@@ -259,7 +345,7 @@ class HvacDriftController:
             self._modes[entity_id] = mode_held
         switching_on = set_mode is not None and climate.state == "off"
         if switching_on:
-            await self._async_set_mode(entity_id, set_mode, call)
+            await self._async_set_mode(entity_id, set_mode, context)
         target, held, reason = plan_drift(
             self._held.get(entity_id),
             current=current,
@@ -269,8 +355,8 @@ class HvacDriftController:
             step=_as_float(attrs.get("target_temp_step")),
             min_temp=_as_float(attrs.get("min_temp"), 7.0),
             max_temp=_as_float(attrs.get("max_temp"), 35.0),
-            invert_shed_when_heating=call.data.get("invert_shed_when_heating", True),
-            skip_when_off=call.data.get("skip_when_off", True),
+            invert_shed_when_heating=data.get("invert_shed_when_heating", True),
+            skip_when_off=data.get("skip_when_off", True),
         )
         if held is None:
             self._held.pop(entity_id, None)
@@ -293,19 +379,19 @@ class HvacDriftController:
                 "set_temperature",
                 {"entity_id": entity_id, "temperature": target},
                 blocking=True,
-                context=call.context,
+                context=context,
             )
         if set_mode is not None and not switching_on:
-            await self._async_set_mode(entity_id, set_mode, call)
+            await self._async_set_mode(entity_id, set_mode, context)
         return result
 
-    async def _async_set_mode(self, entity_id: str, hvac_mode: str, call: Any) -> None:
+    async def _async_set_mode(self, entity_id: str, hvac_mode: str, context: Any) -> None:
         await self.hass.services.async_call(
             "climate",
             "set_hvac_mode",
             {"entity_id": entity_id, "hvac_mode": hvac_mode},
             blocking=True,
-            context=call.context,
+            context=context,
         )
 
 
@@ -328,10 +414,12 @@ async def async_setup_hvac_drift(hass: Any) -> None:
     services.async_register(
         DOMAIN,
         SERVICE_APPLY_HVAC_OFFSET,
-        controller.async_apply,
+        controller.async_handle_call,
         schema=vol.Schema(
             {
                 vol.Required("entity_id"): cv.entity_ids,
+                # The calling automation (`this.entity_id`), so Overture can follow up on its own
+                vol.Optional("automation"): vol.Any(None, cv.string),
                 vol.Optional("offset_sensor", default=DEFAULT_OFFSET_SENSOR): cv.entity_id,
                 vol.Optional("invert_shed_when_heating", default=True): cv.boolean,
                 vol.Optional("skip_when_off", default=True): cv.boolean,
@@ -341,3 +429,13 @@ async def async_setup_hvac_drift(hass: Any) -> None:
         ),
         supports_response=SupportsResponse.OPTIONAL,
     )
+    hass.data.setdefault(DOMAIN, {})["hvac_drift"] = controller
+    from homeassistant.helpers.start import async_at_started
+
+    from homeassistant.core import callback
+
+    @callback
+    def _resume(_hass: Any) -> None:
+        controller.async_resume()
+
+    async_at_started(hass, _resume)

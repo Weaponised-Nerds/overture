@@ -24,6 +24,7 @@ try:
     )
     from .coordinator import OrchestraDataUpdateCoordinator
     from .entity import Entity, OrchestraBaseEntity
+    from .heat_pump_control import HEAT_PUMP_PHASES, directive_phase
 except ImportError:
     from custom_components.overture.const import (
         ASSET_EV,
@@ -44,6 +45,7 @@ except ImportError:
     )
     from custom_components.overture.coordinator import OrchestraDataUpdateCoordinator
     from custom_components.overture.entity import Entity, OrchestraBaseEntity
+    from custom_components.overture.heat_pump_control import HEAT_PUMP_PHASES, directive_phase
 
 try:
     from homeassistant.components.sensor import SensorEntity
@@ -440,10 +442,13 @@ class OrchestraHeatPumpTargetTempSensor(_OrchestraAssetDirectiveSensor):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         disp = self.coordinator.data.dispatch
-        return {
+        attrs = {
             **self._common_attributes(disp.heat_pump_action, disp.heat_pump_reason),
             "run_now": disp.heat_pump_run_now,
         }
+        # Boost, Coast or Normal: the heat pump blueprint triggers on this alone
+        attrs["phase"] = HEAT_PUMP_PHASES[directive_phase(attrs)]
+        return attrs
 
 
 class OrchestraHomeBatteryMinReserveSensor(_OrchestraAssetDirectiveSensor):
