@@ -22,6 +22,7 @@ from .blueprint_installer import (
     BLUEPRINT_HVAC_SETPOINT_OFFSET,
     BLUEPRINT_MORNING_OPEN_UP,
     BLUEPRINT_PEAK_QUIET,
+    BLUEPRINT_SOLAR_SOAK,
     blueprint_path,
 )
 
@@ -44,6 +45,9 @@ class AssetKind:
     fixed_id: str = ""
     # A daily rhythm, which runs with or without Conductor
     rhythm: bool = False
+    # One automation for the whole home whose settings can be changed without restating
+    # its main entity (solar soak: the load order, the tariff)
+    whole_home: bool = False
 
 
 ASSET_KINDS: dict[str, AssetKind] = {
@@ -73,7 +77,13 @@ ASSET_KINDS: dict[str, AssetKind] = {
             "normal_temperature",
             "normal_operation_mode",
         ),
-        help="One per heat pump or hot water system. power_switch is its separate on/off switch, if it has one.",
+        help=(
+            "One per heat pump or hot water system. power_switch is its separate on/off switch, if it has "
+            "one. Conductor only says Boost, Coast or Normal, so always set this unit's own temperatures: "
+            "a hot water tank about boost_temperature 65, coast_temperature 50, normal_temperature 60; a "
+            "pool heat pump about 30 / 26 / 28 (ask the household what they like the pool at). Without a "
+            "boost_temperature it is only switched on at its own setpoint."
+        ),
     ),
     "ev_charger": AssetKind(
         BLUEPRINT_EV_CHARGE_RATE,
@@ -137,6 +147,51 @@ ASSET_KINDS: dict[str, AssetKind] = {
             "Conductor blueprints."
         ),
     ),
+    "solar_soak": AssetKind(
+        BLUEPRINT_SOLAR_SOAK,
+        "Solar soak",
+        "grid_power",
+        ("sensor",),
+        entity_inputs={
+            "solar_power": ("sensor",),
+            "battery_power": ("sensor",),
+            "battery_soc": ("sensor",),
+            "price_entity": ("sensor",),
+            "outdoor_temperature": ("sensor",),
+            "weather_entity": ("weather",),
+            "ev_charger_switch": ("switch",),
+            "ev_charger_current": ("number",),
+            "ev_power": ("sensor",),
+            "ev_plugged": ("binary_sensor",),
+            "hot_water_heater": ("water_heater", "climate", "switch"),
+            "hot_water_power_switch": ("switch",),
+            "hot_water_power": ("sensor",),
+            "aircon_power": ("sensor",),
+            "pool_heater": ("water_heater", "climate", "switch"),
+            "pool_power_switch": ("switch",),
+            "pool_power": ("sensor",),
+        },
+        list_inputs={"aircon": ("climate",)},
+        value_inputs=(
+            "grid_export_positive", "battery_charging_positive", "tariff", "cheap_price", "load_order",
+            "battery_full_pct", "battery_charge_rate_w", "export_limit_w", "ev_min_amps", "ev_max_amps",
+            "ev_phases", "hot_water_target_c", "hot_water_w", "aircon_w", "precool_setpoint_c",
+            "precool_forecast_c", "precool_start", "precool_end", "precool_max_hours", "cooling_outdoor_c", "pool_target_c", "pool_w",
+        ),
+        fixed_id="overture_solar_soak",
+        whole_home=True,
+        help=(
+            "One for the whole home, and it runs with or without Conductor: runs flexible loads on spare "
+            "solar. entities = the grid power sensor (import positive; set grid_export_positive if it shows "
+            "export positive). settings: battery_power (positive = discharging, as Tesla; set "
+            "battery_charging_positive otherwise), battery_soc, solar_power, ev_charger_switch, "
+            "ev_charger_current, ev_power, ev_plugged, hot_water_heater (+ hot_water_power_switch, "
+            "hot_water_target_c), aircon (list of climates or zones, precool_setpoint_c), pool_heater "
+            "(+ pool_power_switch, pool_target_c), tariff (flat, time_of_use or variable; variable also "
+            "takes price_entity and cheap_price in c/kWh), load_order (text such as 'EV > home battery > "
+            "hot water > aircon > pool heating') and export_limit_w (e.g. 1500 in WA)."
+        ),
+    ),
 }
 _KIND_BY_BLUEPRINT = {blueprint_path(k.blueprint): name for name, k in ASSET_KINDS.items()}
 
@@ -185,7 +240,9 @@ def apply_assignment(
     kind = ASSET_KINDS.get(kind_name)
     if kind is None:
         raise AssignmentError(f"Unknown kind '{kind_name}'. Use one of: {', '.join(ASSET_KINDS)}.")
-    if (not entities and not (kind.rhythm and settings)) or (len(entities) > 1 and not kind.multiple):
+    if (not entities and not ((kind.rhythm or kind.whole_home) and settings)) or (
+        len(entities) > 1 and not kind.multiple
+    ):
         raise AssignmentError(
             f"{kind.title} takes exactly one {kind.main_input} entity." if not kind.multiple
             else "List at least one climate entity."
@@ -216,6 +273,10 @@ def apply_assignment(
         automation_id = kind.fixed_id or "overture_hvac_offset"
         if entities or not kind.rhythm:
             inputs[kind.main_input] = sorted(set(entities))
+    elif kind.whole_home:
+        automation_id = kind.fixed_id
+        if entities:
+            inputs[kind.main_input] = entities[0]
     else:
         automation_id = f"overture_{_ID_PREFIX[kind_name]}_{entities[0].split('.', 1)[1]}"
         inputs[kind.main_input] = entities[0]
@@ -238,13 +299,19 @@ def apply_assignment(
             updated[index] = {**automation, "use_blueprint": {"path": path, "input": merged}}
             return updated, {"kind": kind_name, "automation_id": automation.get("id"), "inputs": merged, "updated": True}
 
+    if kind.whole_home and kind.main_input not in inputs:
+        raise AssignmentError(f"{kind.title} isn't set up yet: give its {kind.main_input} entity first.")
     names = ", ".join(entities)
     updated.append(
         {
             "id": automation_id,
             "alias": f"Overture: {kind.title.lower()} follows Conductor ({names})"
-            if not kind.multiple
-            else (f"Overture rhythm: {kind.title.lower()}" if kind.rhythm else "Overture: air conditioning follows Conductor"),
+            if not kind.multiple and not kind.whole_home
+            else (
+                "Overture: solar soak" if kind.whole_home
+                else f"Overture rhythm: {kind.title.lower()}" if kind.rhythm
+                else "Overture: air conditioning follows Conductor"
+            ),
             "description": "Assigned by the Overture setup assistant.",
             "use_blueprint": {"path": path, "input": inputs},
         }

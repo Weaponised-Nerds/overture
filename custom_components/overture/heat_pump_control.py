@@ -4,13 +4,13 @@ Heat pump control held by the Overture integration (`overture.apply_heat_pump`).
 The heat pump blueprint calls this whenever the heat pump directive changes. Energy
 Soak switches the heat pump on (and, for a water heater, sets the soak target), Load
 Shed switches it off, and back on Normal it returns to exactly what it was doing
-before: on or off, and its previous temperature and operation mode. Overture
+before: on or off, and its previous temperature and operation mode. Conductor only sends
+Boost, Coast or Normal; every temperature is set here, per heat pump. Overture
 remembers that starting state, so repeated calls during one event never overwrite it.
 
 Works with water heaters, climate entities and plain switches (e.g. a pool heat pump).
 Fixed Boost, Coast and Normal temperatures (and operation modes) can be set per heat
-pump; Boost replaces Conductor's own soak target, which is meant for hot water tanks
-and is far too hot for e.g. a pool heat pump. Coast is set as Load Shed starts, and
+pump. With no Boost setpoint the heat pump is just switched on at its own setpoint. Coast is set as Load Shed starts, and
 Normal replaces the remembered temperature/mode when the event ends.
 
 When the heat pump has a separate power switch, give it as `power_switch`: the switch
@@ -133,7 +133,10 @@ class HeatPumpController:
         if target_state is None or target_state.state in UNAVAILABLE_STATES:
             return {"skipped": f"{sensor} is {target_state.state if target_state else 'missing'}"}
         phase = directive_phase(target_state.attributes)
-        soak_temperature = preset_temperature(call, "boost_temperature") or _as_float(target_state.state)
+        # Conductor only says Boost, Coast or Normal: the temperatures are this heat pump's
+        # own (a pool heat pump and a hot water tank want very different ones). No Boost
+        # setpoint set means switch on and leave its setpoint alone
+        soak_temperature = preset_temperature(call, "boost_temperature")
 
         switches = call.data.get("power_switch", [])
         results: dict[str, Any] = {}
@@ -219,8 +222,10 @@ class HeatPumpController:
                 notes["operation_mode"] = f"{boost} isn't one of {state.attributes.get('operation_list')}"
             if not mode and not setpoint_only and state.state == "off":
                 await self._async_call("water_heater", "turn_on", entity_id, {}, call)
-            if data:
+            if "temperature" in data:
                 await self._async_call("water_heater", "set_temperature", entity_id, data, call)
+            elif data:
+                await self._async_call("water_heater", "set_operation_mode", entity_id, data, call)
         elif domain == "climate":
             if not setpoint_only and state.state == "off":
                 await self._async_call("climate", "turn_on", entity_id, {}, call)

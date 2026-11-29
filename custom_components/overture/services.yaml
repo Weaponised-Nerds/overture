@@ -138,3 +138,29 @@ set_rhythm_settings:
       selector:
         number: {min: 0, max: 10, step: 0.01, unit_of_measurement: $/kWh, mode: box}
 skip_event: {}
+solar_soak_step:
+  fields:
+    grid_power:
+      required: true
+      selector:
+        entity:
+          filter:
+            - domain: sensor
+              device_class: power
+set_solar_soak_settings:
+  fields:
+    enabled:
+      selector:
+        boolean: {}
+    weather_entity:
+      selector:
+        entity:
+          filter:
+            - domain: weather
+set_appliance_reminders:
+  fields:
+    reminders:
+      required: true
+      example: '[{"appliance": "Dishwasher", "at": "solar"}, {"appliance": "Washing machine", "at": "10:00", "days": ["sat", "sun"]}]'
+      selector:
+        object: {}

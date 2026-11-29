@@ -7,9 +7,11 @@ the target it last set, so each call is idempotent: it sets starting setpoint + 
 offset, never compounding, and restores the starting setpoint when the offset is 0.
 A setpoint changed by hand mid-drift becomes the new starting point.
 
-Pre-heat and pre-cool also switch on a unit that is off, and switch it back off once
-the pre-conditioning ends, however slowly the unit reports being on and whatever mode it
-reports. A unit switched off, or to another mode, by hand mid-event is left as it is.
+Pre-heat and pre-cool only work on an empty home (`occupancy.py`): they switch on a unit
+that is off, and switch it back off once the pre-conditioning ends, however slowly the unit
+reports being on and whatever mode it reports. A unit that was already running is left at
+the household's own setpoint, since that is presumably what they want. A unit switched off,
+or to another mode, by hand mid-event is left as it is.
 """
 
 from __future__ import annotations
@@ -229,14 +231,28 @@ class HvacDriftController:
         attrs = climate.attributes
         current = _as_float(attrs.get("temperature"))
         dispatch_mode = offset_attrs.get("dispatch_mode")
+        pre = dispatch_mode in PRE_MODES and abs(offset) >= 0.05
+        away = True
+        if pre and call.data.get("only_when_away", True):
+            from .occupancy import home_is_empty
+
+            away = home_is_empty(self.hass)
         set_mode, mode_held, mode_reason = plan_mode(
             self._modes.get(entity_id),
             hvac_mode=climate.state,
             hvac_modes=attrs.get("hvac_modes"),
             offset=offset,
             dispatch_mode=dispatch_mode,
-            turn_on_for_pre=call.data.get("turn_on_for_pre", True),
+            turn_on_for_pre=call.data.get("turn_on_for_pre", True) and away,
         )
+        if pre and "set" not in (mode_held or {}):
+            # Pre-conditioning only drives units Overture switched on in an empty home; one
+            # already running stays at the household's setpoint (a held drift is put back)
+            offset = 0.0
+            mode_reason = mode_reason or (
+                "already running, left at the household's setpoint" if climate.state != "off"
+                else "someone may be home, so it isn't switched on" if not away else None
+            )
         if mode_held is None:
             self._modes.pop(entity_id, None)
         else:
@@ -320,6 +336,7 @@ async def async_setup_hvac_drift(hass: Any) -> None:
                 vol.Optional("invert_shed_when_heating", default=True): cv.boolean,
                 vol.Optional("skip_when_off", default=True): cv.boolean,
                 vol.Optional("turn_on_for_pre", default=True): cv.boolean,
+                vol.Optional("only_when_away", default=True): cv.boolean,
             }
         ),
         supports_response=SupportsResponse.OPTIONAL,

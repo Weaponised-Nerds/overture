@@ -61,6 +61,8 @@ UID_SKIP_EVENT = "overture_rhythm_skip_event"
 RHYTHM_SWITCH_PREFIX = "overture_rhythm_switch_"
 RHYTHM_COUNTER_PREFIX = "overture_rhythm_counter_"
 UID_TODAY = "overture_rhythm_today"
+UID_SOLAR_SOAK = "overture_solar_soak_status"
+UID_SOLAR_SOAK_SWITCH = "overture_solar_soak_switch"
 # Older aliases (sensor.conductor_dr_*) repeat other entities, so they stay off the dashboard
 ALIAS_PREFIX = "conductor_dr_"
 
@@ -454,6 +456,10 @@ def build_dashboard(
         today.append({"type": "calendar", "title": "Daily rhythms", "initial_view": "dayGridDay", "entities": [orch[UID_CALENDAR]]})
     rhythm_switches = [orch[u] for u in sorted(orch) if u.startswith(RHYTHM_SWITCH_PREFIX)]
     today += [_tile(s, grid_options={"columns": 6}) for s in rhythm_switches]
+    if orch.get(UID_SOLAR_SOAK):
+        today.append(_tile(orch[UID_SOLAR_SOAK], "Solar soak", grid_options={"columns": 12}))
+    if orch.get(UID_SOLAR_SOAK_SWITCH):
+        today.append(_tile(orch[UID_SOLAR_SOAK_SWITCH], "Use spare solar", grid_options={"columns": 6}))
 
     equipment = _equipment_sections(entities, eq, orch, roles)
 

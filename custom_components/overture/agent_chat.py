@@ -28,7 +28,7 @@ from homeassistant.helpers.storage import Store
 from .const import DOMAIN
 from .schema import to_openapi, vol
 from .equipment_check import equipment_summary
-from .setup_tools import SETUP_API_ID, SETUP_PROMPT, detect_home_equipment
+from .setup_tools import SETUP_API_ID, SETUP_PROMPT, SOLAR_SOAK_PROMPT, detect_home_equipment
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -40,6 +40,7 @@ RELAY_TIMEOUT = aiohttp.ClientTimeout(total=300)
 
 SYSTEM_PROMPT = (
     SETUP_PROMPT
+    + SOLAR_SOAK_PROMPT
     + " You are the Overture setup assistant, shown in a chat drawer inside Home Assistant. "
     "Keep replies short: a few sentences, plain words, no tables. The person can attach "
     "photos from their phone camera. When there is nothing left to do, say so."

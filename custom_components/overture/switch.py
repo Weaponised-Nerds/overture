@@ -52,6 +52,11 @@ async def async_setup_entry(
         from .rhythm_entities import rhythm_switches
 
         async_add_entities(rhythm_switches(engine))
+    soak = hass.data[DOMAIN].get("solar_soak")
+    if soak is not None:
+        from .solar_soak_entities import SolarSoakSwitch
+
+        async_add_entities([SolarSoakSwitch(soak)])
 
 
 class OrchestraConductorOptOutSwitch(OrchestraBaseEntity, SwitchEntity):

@@ -50,8 +50,8 @@ SETUP_PROMPT = (
     "says yes. Then assign each air conditioner (or its zones), heat pump or hot water "
     "system, EV charger and home battery to its Overture blueprint with "
     "overture_assign_equipment, checking overture_get_equipment_assignments first so "
-    "nothing is assigned twice. Solar has no Overture blueprint yet: name it, place it and "
-    "label it. Entity ids stay as they are, so existing automations keep working. "
+    "nothing is assigned twice. Solar itself has no blueprint: name it, place it and "
+    "label it, then set up solar soak (below) from its readings. Entity ids stay as they are, so existing automations keep working. "
     "Equipment the scan didn't find: once the setup list is done (or straight away when "
     "nothing is waiting), call overture_check_equipment. For each kind it reports as not "
     "found (or a missing part, such as a battery beside solar, or pool heating beside hot "
@@ -86,6 +86,27 @@ SETUP_PROMPT = (
     "stopping or restarting one with overture_addon_action."
 )
 
+SOLAR_SOAK_PROMPT = (
+    " Solar soak runs the home's flexible loads on spare solar, with or without Conductor. Once "
+    "solar (and any home battery) is set up, ask which tariff the home is on: flat, time of use, "
+    "or variable/wholesale (such as Amber). On flat and time-of-use tariffs Overture only uses "
+    "spare solar and never imports for loads like pool heating or pre-cooling; on a variable "
+    "tariff it may also run them when the price is cheap (ask what counts as cheap, 8 c/kWh by "
+    "default, and find the price sensor). Explain the default order for spare solar, EV > home "
+    "battery > hot water > aircon > pool heating, and ask if they want it different. Ask whether "
+    "their inverter has an export limit (1.5 kW is common in WA). Then fill it with "
+    "overture_assign_equipment kind solar_soak: entities = the grid power sensor, and settings for "
+    "the battery, EV charger, hot water, A/C zones and pool heater it finds (see its help). On "
+    "Tesla sites use the Tesla readings (site power for the grid, Tesla solar for solar), not the "
+    "Envoy's net figure. The A/C only pre-cools an empty home on hot days, for up to 3 hours before "
+    "the evening peak (Bureau of Meteorology forecast, which Overture sets up by itself in Australia), "
+    "and never touches an A/C that is already running; that needs each person's phone in Home "
+    "Assistant (the companion app) so Overture knows when the home is empty. overture_get_solar_soak shows what it is doing and why. Finally ask "
+    "whether they'd like a reminder to start the dishwasher or washing machine: at a time they "
+    "choose, or 'solar' (the first good spell of spare solar between 9:30 am and 2 pm), and on "
+    "which days; save them with overture_set_appliance_reminders."
+)
+
 
 def async_register_setup_tools(hass: HomeAssistant) -> Callable[[], None]:
     """Make the Overture Setup tool set available to MCP Server and other LLM clients."""
@@ -98,7 +119,7 @@ class OrchestraSetupAPI(llm.API):
     async def async_get_api_instance(self, llm_context: llm.LLMContext) -> llm.APIInstance:
         return llm.APIInstance(
             api=self,
-            api_prompt=SETUP_PROMPT,
+            api_prompt=SETUP_PROMPT + SOLAR_SOAK_PROMPT,
             llm_context=llm_context,
             tools=[
                 GetSetupListTool(),
@@ -124,6 +145,8 @@ class OrchestraSetupAPI(llm.API):
                 GetAddonSettingsTool(),
                 SetAddonSettingsTool(),
                 AddonActionTool(),
+                GetSolarSoakTool(),
+                SetApplianceRemindersTool(),
             ],
         )
 
@@ -505,7 +528,8 @@ class AssignEquipmentTool(_AdminTool):
     description = (
         "Make a piece of equipment follow Conductor, or join a daily rhythm, by filling its Overture "
         "blueprint. kind is air_conditioning, heat_pump, ev_charger or home_battery, or a rhythm: "
-        "heat_shield, morning_open_up or peak_quiet; entities is the entity it controls (for "
+        "heat_shield, morning_open_up or peak_quiet, or solar_soak (spare solar for flexible loads; "
+        "once filled, its settings such as load_order or tariff can be changed with entities []); entities is the entity it controls (for "
         "air_conditioning and the rhythms, every entity in the list, which replaces it). "
         "settings holds the kind's optional extras, such as power_switch or charger_switch. "
         "Updates the existing automation for that equipment instead of adding a second one."
@@ -528,6 +552,62 @@ class AssignEquipmentTool(_AdminTool):
             AssignmentError,
             automations_path(hass),
         )
+
+
+class GetSolarSoakTool(_AdminTool):
+    name = "overture_get_solar_soak"
+    description = (
+        "What solar soak is doing now and why (spare solar, each load's reason, tariff, load order, "
+        "today's forecast high and outdoor temperature), the appliance reminders, and hints: a "
+        "variable-tariff price sensor (Amber) and the Bureau of Meteorology weather if present."
+    )
+
+    async def _async_run(self, hass: HomeAssistant, args: dict[str, Any]) -> dict[str, Any]:
+        from .weather_source import pick_weather_entity
+
+        engine = hass.data.get(DOMAIN, {}).get("solar_soak")
+        reminders = hass.data.get(DOMAIN, {}).get("appliance_reminders")
+        rhythms = hass.data.get(DOMAIN, {}).get("rhythms")
+        amber = [e.entry_id for e in hass.config_entries.async_entries("amberelectric")]
+        prices = [
+            s.entity_id for s in hass.states.async_all("sensor")
+            if "price" in s.entity_id and ("kwh" in str(s.attributes.get("unit_of_measurement", "")).lower())
+        ][:10]
+        return {
+            "enabled": engine.enabled if engine else False,
+            "status": engine.status if engine else "not running",
+            "now": dict(engine.last) if engine else {},
+            "appliance_reminders": reminders.describe() if reminders else [],
+            "hints": {
+                "variable_tariff_likely": bool(amber),
+                "price_sensors": prices,
+                "weather_entity": pick_weather_entity(
+                    hass, (rhythms.settings.get("weather_entity") if rhythms else "") or ""
+                ),
+                "bom_set_up": bool(hass.config_entries.async_entries("bureau_of_meteorology")),
+            },
+        }
+
+
+class SetApplianceRemindersTool(_AdminTool):
+    name = "overture_set_appliance_reminders"
+    description = (
+        "Replace the household's appliance reminders (dishwasher, washing machine, dryer). Each: "
+        "appliance (name), at ('HH:MM' or 'solar' for the first good spell of spare solar), days "
+        "(mon..sun, default every day), and for 'solar' optionally earliest/latest ('HH:MM', default "
+        "09:30 and 14:00). An empty list removes them all."
+    )
+    parameters = vol.Schema({vol.Required("reminders"): [dict]})
+
+    async def _async_run(self, hass: HomeAssistant, args: dict[str, Any]) -> dict[str, Any]:
+        reminders = hass.data.get(DOMAIN, {}).get("appliance_reminders")
+        if reminders is None:
+            return {"error": "Appliance reminders aren't running on this box."}
+        call = type("Call", (), {"data": {"reminders": list(args.get("reminders") or [])}})()
+        try:
+            return await reminders.async_set(call)
+        except (TypeError, ValueError) as err:
+            return {"error": f"Couldn't read those reminders: {err}"}
 
 
 class RemoveEquipmentAssignmentTool(_AdminTool):

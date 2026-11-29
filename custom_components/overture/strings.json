@@ -253,6 +253,40 @@
     "skip_event": {
       "name": "Skip this event",
       "description": "Runs the current Conductor event on the normal schedule. The next event applies as usual."
+    },
+    "solar_soak_step": {
+      "name": "Solar soak step",
+      "description": "Runs one minute of solar soak: reads the meters and switches the flexible loads that spare solar can run. The solar soak blueprint calls this every minute.",
+      "fields": {
+        "grid_power": {
+          "name": "Grid power",
+          "description": "Power to or from the grid, import positive."
+        }
+      }
+    },
+    "set_solar_soak_settings": {
+      "name": "Solar soak settings",
+      "description": "Turns solar soak on or off, or picks the weather it plans from. The load order and tariff are in the solar soak automation.",
+      "fields": {
+        "enabled": {
+          "name": "On",
+          "description": "Off puts back everything solar soak switched on."
+        },
+        "weather_entity": {
+          "name": "Weather",
+          "description": "Empty uses the Bureau of Meteorology, then Home Assistant's forecast."
+        }
+      }
+    },
+    "set_appliance_reminders": {
+      "name": "Appliance reminders",
+      "description": "Replaces the reminders to start the dishwasher or washing machine while the sun is up.",
+      "fields": {
+        "reminders": {
+          "name": "Reminders",
+          "description": "A list of {appliance, at ('HH:MM' or 'solar'), days, earliest, latest}."
+        }
+      }
     }
   }
 }

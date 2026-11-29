@@ -113,6 +113,11 @@ async def async_setup_entry(
         from .rhythm_entities import rhythm_sensors
 
         async_add_entities(rhythm_sensors(engine))
+    soak = hass.data[DOMAIN].get("solar_soak")
+    if soak is not None:
+        from .solar_soak_entities import SolarSoakSensor
+
+        async_add_entities([SolarSoakSensor(soak)])
 
 
 class OrchestraWEMOperationalDemandSensor(OrchestraBaseEntity, SensorEntity):

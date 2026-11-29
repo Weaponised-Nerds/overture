@@ -1,0 +1,521 @@
+blueprint:
+  name: Overture - Solar soak
+  description: 'Runs the home''s flexible loads on spare solar, in the order you choose (EV, home battery, hot water,
+    air conditioning, pool heating by default). On a flat or time-of-use tariff nothing it starts ever imports from
+    the grid or drains the home battery: when the sun fades, the last load in the order stops first. On a variable
+    tariff loads may also run when power is cheap. The air conditioning only pre-cools an empty home (by Home
+    Assistant''s people), for a few hours before the evening peak on hot days (Bureau of Meteorology forecast or
+    outdoor temperature), so you come home to a comfortable house; an A/C that is already running is never touched.
+    Other days its share goes to the EV, hot water or pool. Anything you switch yourself is left alone for the rest of the day. It steps
+    aside while Conductor runs an event. sensor.overture_solar_soak shows what it''s doing and why; switch.overture_solar_soak
+    turns it off.'
+  domain: automation
+  author: Weaponised Nerds
+  homeassistant:
+    min_version: 2024.10.0
+  source_url: https://github.com/Weaponised-Nerds/overture/blob/main/custom_components/overture/blueprints/automation/overture_solar_soak.yaml
+  input:
+    meters:
+      name: Meters
+      icon: mdi:meter-electric
+      input:
+        grid_power:
+          name: Grid power
+          description: Power to or from the grid (W or kW). Import should read positive; tick the box below if yours
+            shows export as positive.
+          selector:
+            entity:
+              filter:
+              - domain:
+                - sensor
+                device_class: power
+        grid_export_positive:
+          name: Grid sensor shows export as positive
+          description: Most meters show import positive (Tesla site power does).
+          default: false
+          selector:
+            boolean: {}
+        solar_power:
+          name: Solar power
+          description: For the status card only. On Tesla sites use the Tesla solar reading.
+          default: ''
+          selector:
+            entity:
+              filter:
+              - domain:
+                - sensor
+                device_class: power
+              multiple: false
+        battery_power:
+          name: Home battery power
+          description: Leave empty without a home battery.
+          default: ''
+          selector:
+            entity:
+              filter:
+              - domain:
+                - sensor
+                device_class: power
+              multiple: false
+        battery_charging_positive:
+          name: Battery sensor shows charging as positive
+          description: 'Tesla and most inverters show discharging as positive: leave this off for them.'
+          default: false
+          selector:
+            boolean: {}
+        battery_soc:
+          name: Home battery charge (%)
+          description: ''
+          default: ''
+          selector:
+            entity:
+              filter:
+              - domain:
+                - sensor
+                device_class: battery
+              multiple: false
+    tariff_section:
+      name: Tariff and load order
+      icon: mdi:sort
+      input:
+        tariff:
+          name: Tariff
+          description: 'Flat and time-of-use tariffs use spare solar only: nothing Overture starts ever imports.
+            A variable (wholesale) tariff, such as Amber, may also run loads from the grid when power is cheap.'
+          default: flat
+          selector:
+            select:
+              options:
+              - label: Flat
+                value: flat
+              - label: Time of use
+                value: time_of_use
+              - label: Variable (wholesale)
+                value: variable
+        price_entity:
+          name: Price sensor (variable tariffs)
+          description: The live general price, in c/kWh or $/kWh.
+          default: ''
+          selector:
+            entity:
+              filter:
+              - domain:
+                - sensor
+              multiple: false
+        cheap_price:
+          name: Cheap price
+          description: On a variable tariff, loads may run from the grid at or below this price.
+          default: 8
+          selector:
+            number:
+              min: -100
+              max: 100
+              step: 0.5
+              unit_of_measurement: c/kWh
+              mode: box
+        load_order:
+          name: Load order
+          description: 'Who gets spare solar first. Any order of: EV, home battery, hot water, aircon, pool heating.
+            Loads left out go at the end.'
+          default: EV > home battery > hot water > aircon > pool heating
+          selector:
+            text: {}
+        battery_full_pct:
+          name: Home battery counts as full at
+          description: Loads after the home battery wait until it reaches this, unless there's more spare solar
+            than it can take.
+          default: 95
+          selector:
+            number:
+              min: 50
+              max: 100
+              step: 1
+              unit_of_measurement: '%'
+              mode: box
+        battery_charge_rate_w:
+          name: Home battery charge rate
+          description: How much spare solar the home battery takes before loads after it get any.
+          default: 5000
+          selector:
+            number:
+              min: 0
+              max: 50000
+              step: 100
+              unit_of_measurement: W
+              mode: box
+        export_limit_w:
+          name: Export limit
+          description: If your inverter limits export (often 1500 W in WA), Overture tries the next load when export
+            sits at the limit, because the panels are probably being held back. 0 = no limit.
+          default: 0
+          selector:
+            number:
+              min: 0
+              max: 30000
+              step: 100
+              unit_of_measurement: W
+              mode: box
+    ev_section:
+      name: EV charger
+      icon: mdi:ev-station
+      collapsed: true
+      input:
+        ev_charger_switch:
+          name: Charging switch
+          description: ''
+          default: ''
+          selector:
+            entity:
+              filter:
+              - domain:
+                - switch
+              multiple: false
+        ev_charger_current:
+          name: Charging current (amps)
+          description: Lets Overture follow spare solar from 6 A up.
+          default: ''
+          selector:
+            entity:
+              filter:
+              - domain:
+                - number
+              multiple: false
+        ev_power:
+          name: Charger power
+          description: Optional. Lets Overture see when the car is full.
+          default: ''
+          selector:
+            entity:
+              filter:
+              - domain:
+                - sensor
+                device_class: power
+              multiple: false
+        ev_plugged:
+          name: Plugged in
+          description: Optional.
+          default: ''
+          selector:
+            entity:
+              filter:
+              - domain:
+                - binary_sensor
+              multiple: false
+        ev_min_amps:
+          name: Least current
+          description: ''
+          default: 6
+          selector:
+            number:
+              min: 1
+              max: 32
+              step: 1
+              unit_of_measurement: A
+              mode: box
+        ev_max_amps:
+          name: Most current
+          description: ''
+          default: 32
+          selector:
+            number:
+              min: 6
+              max: 80
+              step: 1
+              unit_of_measurement: A
+              mode: box
+        ev_phases:
+          name: Phases
+          description: ''
+          default: 1
+          selector:
+            number:
+              min: 1
+              max: 3
+              step: 2
+              unit_of_measurement: phases
+              mode: box
+    hot_water_section:
+      name: Hot water
+      icon: mdi:water-boiler
+      collapsed: true
+      input:
+        hot_water_heater:
+          name: Hot water system
+          description: A water heater, climate or switch.
+          default: ''
+          selector:
+            entity:
+              filter:
+              - domain:
+                - water_heater
+                - climate
+                - switch
+              multiple: false
+        hot_water_power_switch:
+          name: Separate power switch
+          description: If it has one.
+          default: ''
+          selector:
+            entity:
+              filter:
+              - domain:
+                - switch
+              multiple: false
+        hot_water_power:
+          name: Power
+          description: Optional. Lets Overture see when the tank is hot.
+          default: ''
+          selector:
+            entity:
+              filter:
+              - domain:
+                - sensor
+                device_class: power
+              multiple: false
+        hot_water_target_c:
+          name: Soak temperature
+          description: Heat the tank to this on spare solar. 0 = leave its own setting.
+          default: 60
+          selector:
+            number:
+              min: 0
+              max: 75
+              step: 1
+              unit_of_measurement: °C
+              mode: box
+        hot_water_w:
+          name: Power when heating
+          description: ''
+          default: 1000
+          selector:
+            number:
+              min: 100
+              max: 10000
+              step: 100
+              unit_of_measurement: W
+              mode: box
+    aircon_section:
+      name: Air conditioning
+      icon: mdi:air-conditioner
+      collapsed: true
+      input:
+        aircon:
+          name: Air conditioners
+          description: On zoned systems (AirTouch and similar) list the zones.
+          default: []
+          selector:
+            entity:
+              filter:
+              - domain:
+                - climate
+              multiple: true
+        aircon_power:
+          name: Power
+          description: Optional.
+          default: ''
+          selector:
+            entity:
+              filter:
+              - domain:
+                - sensor
+                device_class: power
+              multiple: false
+        aircon_w:
+          name: Power when cooling
+          description: ''
+          default: 2500
+          selector:
+            number:
+              min: 300
+              max: 20000
+              step: 100
+              unit_of_measurement: W
+              mode: box
+        precool_setpoint_c:
+          name: Pre-cool to
+          description: ''
+          default: 23
+          selector:
+            number:
+              min: 16
+              max: 28
+              step: 0.5
+              unit_of_measurement: °C
+              mode: box
+        precool_forecast_c:
+          name: Pre-cool on days forecast at least
+          description: On these days, while nobody is home, the A/C goes first in the pre-cool window, to bank the
+            cool before the evening peak.
+          default: 32
+          selector:
+            number:
+              min: 20
+              max: 50
+              step: 1
+              unit_of_measurement: °C
+              mode: box
+        precool_start:
+          name: Pre-cool no earlier than
+          default: '11:00:00'
+          selector:
+            time: {}
+        precool_max_hours:
+          name: Pre-cool for at most
+          description: Hours before the pre-cool end. 3 means 1 pm to 4 pm by default.
+          default: 3
+          selector:
+            number:
+              min: 0.5
+              max: 8
+              step: 0.5
+              unit_of_measurement: h
+              mode: box
+        precool_end:
+          name: Pre-cool until
+          description: The evening peak starts here.
+          default: '16:00:00'
+          selector:
+            time: {}
+        cooling_outdoor_c:
+          name: Or pre-cool once it is at least
+          description: Outside, from the weather (Bureau of Meteorology when it's set up).
+          default: 30
+          selector:
+            number:
+              min: 15
+              max: 50
+              step: 1
+              unit_of_measurement: °C
+              mode: box
+        outdoor_temperature:
+          name: Outdoor temperature sensor
+          description: Optional. Leave empty to use the weather's reading.
+          default: ''
+          selector:
+            entity:
+              filter:
+              - domain:
+                - sensor
+                device_class: temperature
+              multiple: false
+        weather_entity:
+          name: Weather
+          description: Optional. Leave empty to use the Bureau of Meteorology, or Home Assistant's forecast.
+          default: ''
+          selector:
+            entity:
+              filter:
+              - domain:
+                - weather
+              multiple: false
+    pool_section:
+      name: Pool heating
+      icon: mdi:pool-thermometer
+      collapsed: true
+      input:
+        pool_heater:
+          name: Pool heater
+          description: A water heater, climate or switch.
+          default: ''
+          selector:
+            entity:
+              filter:
+              - domain:
+                - water_heater
+                - climate
+                - switch
+              multiple: false
+        pool_power_switch:
+          name: Separate power switch
+          description: If it has one.
+          default: ''
+          selector:
+            entity:
+              filter:
+              - domain:
+                - switch
+              multiple: false
+        pool_power:
+          name: Power
+          description: Optional.
+          default: ''
+          selector:
+            entity:
+              filter:
+              - domain:
+                - sensor
+                device_class: power
+              multiple: false
+        pool_target_c:
+          name: Soak temperature
+          description: 0 = leave its own setting.
+          default: 0
+          selector:
+            number:
+              min: 0
+              max: 40
+              step: 0.5
+              unit_of_measurement: °C
+              mode: box
+        pool_w:
+          name: Power when heating
+          description: ''
+          default: 2000
+          selector:
+            number:
+              min: 100
+              max: 20000
+              step: 100
+              unit_of_measurement: W
+              mode: box
+mode: single
+max_exceeded: silent
+triggers:
+- trigger: time_pattern
+  minutes: /1
+- trigger: homeassistant
+  event: start
+actions:
+- action: overture.solar_soak_step
+  data:
+    grid_power: !input grid_power
+    grid_export_positive: !input grid_export_positive
+    solar_power: !input solar_power
+    battery_power: !input battery_power
+    battery_charging_positive: !input battery_charging_positive
+    battery_soc: !input battery_soc
+    tariff: !input tariff
+    price_entity: !input price_entity
+    cheap_price: !input cheap_price
+    load_order: !input load_order
+    battery_full_pct: !input battery_full_pct
+    battery_charge_rate_w: !input battery_charge_rate_w
+    export_limit_w: !input export_limit_w
+    ev_charger_switch: !input ev_charger_switch
+    ev_charger_current: !input ev_charger_current
+    ev_power: !input ev_power
+    ev_plugged: !input ev_plugged
+    ev_min_amps: !input ev_min_amps
+    ev_max_amps: !input ev_max_amps
+    ev_phases: !input ev_phases
+    hot_water_heater: !input hot_water_heater
+    hot_water_power_switch: !input hot_water_power_switch
+    hot_water_power: !input hot_water_power
+    hot_water_target_c: !input hot_water_target_c
+    hot_water_w: !input hot_water_w
+    aircon: !input aircon
+    aircon_power: !input aircon_power
+    aircon_w: !input aircon_w
+    precool_setpoint_c: !input precool_setpoint_c
+    precool_forecast_c: !input precool_forecast_c
+    precool_start: !input precool_start
+    precool_end: !input precool_end
+    cooling_outdoor_c: !input cooling_outdoor_c
+    precool_max_hours: !input precool_max_hours
+    outdoor_temperature: !input outdoor_temperature
+    weather_entity: !input weather_entity
+    pool_heater: !input pool_heater
+    pool_power_switch: !input pool_power_switch
+    pool_power: !input pool_power
+    pool_target_c: !input pool_target_c
+    pool_w: !input pool_w

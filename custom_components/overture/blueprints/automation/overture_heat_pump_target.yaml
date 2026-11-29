@@ -7,9 +7,10 @@ blueprint:
 
 
     Set the three setpoints (and operation modes) for this heat pump: a pool heat pump
-    might use 30 / 26 / 28 °C, a hot water tank 65 / 50 / 60 °C. Leave a temperature at
-    0 to use Conductor's own target for Boost (made for hot water tanks), or what the
-    heat pump was set to before the event for Normal. Every temperature is kept within
+    might use 30 / 26 / 28 °C, a hot water tank 65 / 50 / 60 °C. Conductor only says
+    Boost, Coast or Normal; the temperatures are always these local ones. Leave Boost at
+    0 to just switch the heat pump on at its own setpoint, and Normal at 0 to put back
+    what it was set to before the event. Every temperature is kept within
     the heat pump's own min/max.
 
 
@@ -40,7 +41,7 @@ blueprint:
             - domain: [switch, input_boolean, climate, water_heater]
     boost_temperature:
       name: Boost setpoint (Energy Soak)
-      description: 0 uses Conductor's own soak target.
+      description: 0 switches it on at its own setpoint.
       default: 0
       selector:
         number: {min: 0, max: 80, step: 0.5, unit_of_measurement: °C, mode: box}

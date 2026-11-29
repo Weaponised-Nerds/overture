@@ -282,6 +282,24 @@ async def _async_start_rhythms(hass: Any) -> None:
         await async_setup_event_notifier(hass)
     except Exception as err:  # Conductor control keeps working without rhythms
         _LOGGER.warning("Overture rhythms not started: %s", err)
+    try:
+        from .solar_soak import async_setup_solar_soak
+
+        await async_setup_solar_soak(hass)
+    except Exception as err:  # the rest of Overture keeps working without solar soak
+        _LOGGER.warning("Overture solar soak not started: %s", err)
+    try:
+        from .appliance_reminders import async_setup_appliance_reminders
+
+        await async_setup_appliance_reminders(hass)
+    except Exception as err:
+        _LOGGER.warning("Overture appliance reminders not started: %s", err)
+    try:
+        from .bom_setup import async_schedule_bom_setup
+
+        async_schedule_bom_setup(hass)
+    except Exception as err:
+        _LOGGER.warning("Overture BOM weather setup not scheduled: %s", err)
 
 
 async def async_setup_entry(hass: Any, entry: Any) -> bool:
@@ -355,6 +373,10 @@ async def async_unload_entry(hass: Any, entry: Any) -> bool:
         notifier = hass.data[DOMAIN].pop("event_notifier", None)
         if notifier:
             notifier.async_stop()
+        reminders = hass.data[DOMAIN].pop("appliance_reminders", None)
+        if reminders:
+            reminders.async_stop()
+        hass.data[DOMAIN].pop("solar_soak", None)
         rhythms = hass.data[DOMAIN].get("rhythms")
         if rhythms:
             rhythms.async_stop()

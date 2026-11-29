@@ -27,6 +27,7 @@ try:
         RHYTHM_HEAT_SHIELD,
         RHYTHM_MORNING_OPEN_UP,
         RHYTHM_PEAK_QUIET,
+        RHYTHM_SEA_BREEZE,
         RHYTHMS,
         DayPlan,
         comfort_offset,
@@ -36,6 +37,7 @@ try:
         plan_day,
         plan_hold,
         plan_release,
+        sea_breeze_message,
     )
 except ImportError:
     from custom_components.overture.const import DOMAIN, SIGNAL_ENERGY_SOAK
@@ -44,6 +46,7 @@ except ImportError:
         RHYTHM_HEAT_SHIELD,
         RHYTHM_MORNING_OPEN_UP,
         RHYTHM_PEAK_QUIET,
+        RHYTHM_SEA_BREEZE,
         RHYTHMS,
         DayPlan,
         comfort_offset,
@@ -53,6 +56,7 @@ except ImportError:
         plan_day,
         plan_hold,
         plan_release,
+        sea_breeze_message,
     )
 
 _LOGGER = logging.getLogger(__name__)
@@ -68,6 +72,7 @@ SERVICE_SEND_HEADSUP = "send_rhythm_headsup"
 ACTION_SKIP_TODAY = "ORCHESTRA_SKIP_TODAY"
 ACTION_COOLER_PLEASE = "ORCHESTRA_COOLER_PLEASE"
 HEADSUP_TAG = "overture-headsup"
+SEA_BREEZE_TAG = "overture-sea-breeze"
 
 
 def _empty_counters(day: date) -> dict[str, Any]:
@@ -88,6 +93,7 @@ class RhythmEngine:
         self.skip_set_opt_out = False
         self.cooler_dispatch_id: str | None = None
         self.taps: list[str] = []
+        self.sea_breeze_date: str | None = None
         self.counters: dict[str, Any] = _empty_counters(self._today())
         self.plan: DayPlan | None = None
         self._listeners: list[Callable[[], None]] = []
@@ -115,6 +121,7 @@ class RhythmEngine:
         self.skip_set_opt_out = bool(data.get("skip_set_opt_out"))
         self.cooler_dispatch_id = data.get("cooler_dispatch_id")
         self.taps = list(data.get("taps") or [])
+        self.sea_breeze_date = data.get("sea_breeze_date")
         counters = data.get("counters") or {}
         if counters.get("date") == self._today().isoformat():
             self.counters = {**_empty_counters(self._today()), **counters}
@@ -129,6 +136,7 @@ class RhythmEngine:
                 "cooler_dispatch_id": self.cooler_dispatch_id,
                 "taps": self.taps,
                 "counters": self.counters,
+                "sea_breeze_date": self.sea_breeze_date,
             },
             1,
         )
@@ -167,6 +175,9 @@ class RhythmEngine:
 
         self._unsubs.append(async_track_time_change(self.hass, self._async_midnight, hour=0, minute=1, second=0))
         self._unsubs.append(async_track_time_change(self.hass, self._async_hourly, minute=5, second=0))
+        self._unsubs.append(
+            async_track_time_change(self.hass, self._async_sea_breeze, minute=list(range(2, 60, 10)), second=0)
+        )
         self._unsubs.append(
             self.hass.bus.async_listen("mobile_app_notification_action", self._async_notification_action)
         )
@@ -226,31 +237,10 @@ class RhythmEngine:
 
     # ---------------------------------------------------------------- planning
     async def _async_forecast_max(self) -> float | None:
-        entity_id = self.settings.get("weather_entity") or next(
-            iter(sorted(self.hass.states.async_entity_ids("weather"))), None
-        )
-        if not entity_id:
-            return None
-        try:
-            response = await self.hass.services.async_call(
-                "weather",
-                "get_forecasts",
-                {"entity_id": entity_id, "type": "daily"},
-                blocking=True,
-                return_response=True,
-            )
-        except Exception as err:
-            _LOGGER.debug("No daily forecast from %s: %s", entity_id, err)
-            return None
-        forecast = ((response or {}).get(entity_id) or {}).get("forecast") or []
-        today = self._today()
-        from homeassistant.util import dt as dt_util
+        from .weather_source import async_forecast_max, pick_weather_entity
 
-        for entry in forecast:
-            when = dt_util.parse_datetime(str(entry.get("datetime", "")))
-            if when is not None and dt_util.as_local(when).date() == today:
-                return _as_float(entry.get("temperature"))
-        return _as_float(forecast[0].get("temperature")) if forecast else None
+        entity_id = pick_weather_entity(self.hass, self.settings.get("weather_entity") or "")
+        return await async_forecast_max(self.hass, entity_id, self._today())
 
     async def async_replan(self) -> None:
         from homeassistant.util import dt as dt_util
@@ -265,6 +255,69 @@ class RhythmEngine:
             settings=self.settings,
         )
         self._changed()
+
+    # ---------------------------------------------------------------- sea breeze
+    def _indoor_temperature(self) -> float | None:
+        sensors = list(self.settings.get("indoor_sensors") or [])
+        readings: list[float] = []
+        for entity_id in sensors:
+            state = self.hass.states.get(entity_id)
+            value = _as_float(state.state) if state else None
+            if value is not None:
+                readings.append(value)
+        if not sensors:
+            for entity_id in self.hass.states.async_entity_ids("climate"):
+                state = self.hass.states.get(entity_id)
+                value = _as_float(state.attributes.get("current_temperature")) if state else None
+                if value is not None:
+                    readings.append(value)
+        return round(sum(readings) / len(readings), 1) if readings else None
+
+    async def _async_sea_breeze(self, _now: Any = None) -> str | None:
+        """Tell the household to open up, at most once a day."""
+        from .weather_source import outdoor_temperature, pick_weather_entity
+
+        now = self._now()
+        today = now.date().isoformat()
+        if not self.enabled(RHYTHM_SEA_BREEZE) or self.skipped_today or self.sea_breeze_date == today:
+            return None
+        quiet = (
+            parse_hhmm(self.settings.get("quiet_start", ""), DEFAULT_SETTINGS["quiet_start"]),
+            parse_hhmm(self.settings.get("quiet_end", ""), DEFAULT_SETTINGS["quiet_end"]),
+        )
+        if in_quiet_hours(now.time(), *quiet):
+            return None
+        weather = pick_weather_entity(self.hass, self.settings.get("weather_entity") or "")
+        state = self.hass.states.get(weather) if weather else None
+        wind = state.attributes.get("wind_bearing") if state else None
+        text = sea_breeze_message(
+            now,
+            outdoor_c=outdoor_temperature(self.hass, weather),
+            indoor_c=self._indoor_temperature(),
+            forecast_max_c=self.plan.forecast_max_c if self.plan else None,
+            settings=self.settings,
+            wind=wind if isinstance(wind, str) else None,
+        )
+        if text is None:
+            return None
+        self.sea_breeze_date = today
+        self._changed()
+        await self._async_notify("Open up the house", text, SEA_BREEZE_TAG)
+        return text
+
+    async def _async_notify(self, title: str, text: str, tag: str) -> None:
+        targets = self._notify_targets()
+        for service in targets:
+            try:
+                await self.hass.services.async_call(
+                    "notify", service, {"title": title, "message": text, "data": {"tag": tag}}, blocking=True
+                )
+            except Exception as err:
+                _LOGGER.warning("Overture notice not sent to notify.%s: %s", service, err)
+        if not targets:
+            from homeassistant.components import persistent_notification
+
+            persistent_notification.async_create(self.hass, text, title=title, notification_id=tag)
 
     # ---------------------------------------------------------------- steps
     async def async_rhythm_step(self, call: Any) -> dict[str, Any]:
@@ -562,6 +615,11 @@ async def async_setup_rhythms(hass: Any) -> RhythmEngine | None:
                 vol.Optional("event_notifications"): cv.boolean,
                 vol.Optional("incentive_program"): cv.string,
                 vol.Optional("incentive_aud_per_kwh"): vol.Coerce(float),
+                vol.Optional("sea_breeze_from"): cv.string,
+                vol.Optional("sea_breeze_until"): cv.string,
+                vol.Optional("sea_breeze_gap_c"): vol.Coerce(float),
+                vol.Optional("sea_breeze_indoor_c"): vol.Coerce(float),
+                vol.Optional("indoor_sensors"): vol.All(cv.ensure_list, [cv.entity_id]),
             }
         ),
     )

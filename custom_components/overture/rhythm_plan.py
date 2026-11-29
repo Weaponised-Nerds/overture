@@ -21,11 +21,14 @@ from typing import Any
 RHYTHM_HEAT_SHIELD = "heat_shield"
 RHYTHM_MORNING_OPEN_UP = "morning_open_up"
 RHYTHM_PEAK_QUIET = "peak_quiet"
+RHYTHM_SEA_BREEZE = "sea_breeze"
 
 RHYTHMS: dict[str, str] = {
     RHYTHM_HEAT_SHIELD: "Heat shield",
     RHYTHM_MORNING_OPEN_UP: "Morning open-up",
     RHYTHM_PEAK_QUIET: "Peak quiet",
+    # A notice, no devices: open up the house once it's cooler outside than in
+    RHYTHM_SEA_BREEZE: "Sea breeze",
 }
 
 # Which way a window faces, as the compass bearing of the direction it looks out to
@@ -52,6 +55,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # A retailer program that pays for taking part, shown in event notices when set
     "incentive_program": "",
     "incentive_aud_per_kwh": 0.0,
+    # Sea breeze: tell the household to open up once it is this much cooler outside than
+    # inside, on a warm afternoon or evening, so the A/C has less to do in the peak
+    "sea_breeze_from": "12:00",
+    "sea_breeze_until": "20:00",
+    "sea_breeze_gap_c": 2.0,
+    "sea_breeze_indoor_c": 25.0,
+    # Indoor temperature sensors; empty uses the A/C units' own room readings
+    "indoor_sensors": [],
 }
 
 # A window gets direct sun while the sun is above this elevation and within this many
@@ -342,3 +353,39 @@ def plan_release(state: str | None, *, set_to: str) -> str:
     if set_to == "closed":
         return "restore" if state in COVER_SHUT else "drop"
     return "restore" if state == set_to else "drop"
+
+
+def sea_breeze_message(
+    now: datetime,
+    *,
+    outdoor_c: float | None,
+    indoor_c: float | None,
+    forecast_max_c: float | None,
+    settings: dict[str, Any],
+    wind: str | None = None,
+) -> str | None:
+    """
+    The "open up the house" notice, or None. Sent on a warm day (forecast at or above
+    `hot_day_c`, or already `sea_breeze_indoor_c` inside) once the outdoor temperature from
+    the weather (BOM's latest observation) has dropped `sea_breeze_gap_c` below indoors,
+    between `sea_breeze_from` and `sea_breeze_until`: free cooling that means the A/C
+    isn't needed, or works less, through the evening peak.
+    """
+    s = {**DEFAULT_SETTINGS, **(settings or {})}
+    start = parse_hhmm(s.get("sea_breeze_from"), DEFAULT_SETTINGS["sea_breeze_from"])
+    end = parse_hhmm(s.get("sea_breeze_until"), DEFAULT_SETTINGS["sea_breeze_until"])
+    if outdoor_c is None or indoor_c is None or not start <= now.time() < end:
+        return None
+    warm_inside = float(s["sea_breeze_indoor_c"])
+    hot_day = forecast_max_c is not None and forecast_max_c >= float(s["hot_day_c"])
+    if indoor_c < warm_inside - (1.0 if hot_day else 0.0):
+        return None
+    if outdoor_c > indoor_c - float(s["sea_breeze_gap_c"]):
+        return None
+    breeze = f", with a {wind} breeze" if wind else ""
+    peak = parse_hhmm(s.get("peak_end"), DEFAULT_SETTINGS["peak_end"])
+    return (
+        f"It's {outdoor_c:g} °C outside and {indoor_c:g} °C inside{breeze}. Open up the house "
+        f"and let it cool down for free, so the A/C has less to do before {_clock(datetime.combine(now.date(), peak))}. "
+        "If the A/C is on, switch it off while the windows are open."
+    )

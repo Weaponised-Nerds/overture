@@ -48,8 +48,9 @@ blueprint:
       name: Switch on for pre-heat and pre-cool
       description: >-
         Switch a unit that is off on (in heat or cool) for a Conductor pre-heat or
-        pre-cool, and back off when it ends. A unit switched off by hand during the
-        event is left off.
+        pre-cool, and back off when it ends. Only while nobody is home (by Home
+        Assistant's people): a unit that is already running keeps the household's own
+        setpoint. A unit switched off by hand during the event is left off.
       default: true
       selector:
         boolean: {}

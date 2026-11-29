@@ -21,6 +21,8 @@ BLUEPRINT_HOME_BATTERY_RESERVE = "overture_home_battery_reserve.yaml"
 BLUEPRINT_HEAT_SHIELD = "overture_heat_shield.yaml"
 BLUEPRINT_MORNING_OPEN_UP = "overture_morning_open_up.yaml"
 BLUEPRINT_PEAK_QUIET = "overture_peak_quiet.yaml"
+# Solar soak (solar_soak.py): flexible loads on spare solar, with or without Conductor
+BLUEPRINT_SOLAR_SOAK = "overture_solar_soak.yaml"
 # Trials: Conductor runs one week and rests the next
 BLUEPRINT_TRIAL_WEEKLY_OPT_OUT = "overture_trial_weekly_opt_out.yaml"
 
