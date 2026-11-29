@@ -1,7 +1,7 @@
 {
   "domain": "overture",
   "name": "Overture",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "documentation": "https://github.com/Weaponised-Nerds/overture",
   "issue_tracker": "https://github.com/Weaponised-Nerds/overture/issues",
   "dependencies": ["http", "webhook", "frontend", "panel_custom", "websocket_api"],

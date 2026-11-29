@@ -27,7 +27,8 @@ from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN
 from .schema import to_openapi, vol
-from .setup_tools import SETUP_API_ID, SETUP_PROMPT
+from .equipment_check import equipment_summary
+from .setup_tools import SETUP_API_ID, SETUP_PROMPT, detect_home_equipment
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -212,6 +213,11 @@ def ws_status(hass: HomeAssistant, connection: websocket_api.ActiveConnection, m
     setup_agent = hass.data.get(DOMAIN, {}).get("setup_agent")
     open_items = len(setup_agent.open_items) if setup_agent is not None else 0
     waiting = len(hass.config_entries.flow.async_progress())
+    try:
+        equipment = equipment_summary(detect_home_equipment(hass))
+    except Exception:  # the scan only shapes the greeting; never fail the status for it
+        _LOGGER.exception("Overture equipment scan failed")
+        equipment = []
     connection.send_result(
         msg["id"],
         {
@@ -219,6 +225,7 @@ def ws_status(hass: HomeAssistant, connection: websocket_api.ActiveConnection, m
             "open_items": open_items,
             "waiting_devices": waiting,
             "claim_needed": bool(setup_agent and setup_agent.claim_needed),
+            "equipment": equipment,
         },
     )
 

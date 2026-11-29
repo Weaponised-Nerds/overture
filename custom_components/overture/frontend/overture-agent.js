@@ -20,6 +20,12 @@ const STYLE = `
   .note { align-self: center; font-size: 13px; color: var(--secondary-text-color, #727272); }
   .error { align-self: center; font-size: 14px; color: var(--error-color, #db4437); text-align: center; }
   .start { align-self: center; margin-top: 4px; }
+  .presets { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px 0; }
+  .presets[hidden] { display: none; }
+  .chip { flex: none; height: 32px; padding: 0 12px; border-radius: 16px; font: inherit; font-size: 13px; cursor: pointer;
+    border: 1px solid var(--divider-color, #ccc); background: var(--card-background-color, #fff); color: var(--primary-text-color, #212121); }
+  .chip.missing { border-color: var(--primary-color, #03a9f4); color: var(--primary-color, #03a9f4); }
+  .chip:disabled { opacity: 0.5; cursor: default; }
   form { display: flex; gap: 8px; align-items: flex-end; padding: 12px; border-top: 1px solid var(--divider-color, #e0e0e0);
     padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
   textarea { flex: 1; resize: none; min-height: 40px; max-height: 120px; padding: 10px; border-radius: 10px; font: inherit; font-size: 15px;
@@ -47,6 +53,10 @@ function escapeHtml(text) {
 
 function formatReply(text) {
   return escapeHtml(text).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>");
+}
+
+function listWords(items) {
+  return items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
 }
 
 async function shrinkPhoto(file) {
@@ -93,6 +103,7 @@ class OrchestraAgentChat extends HTMLElement {
           ${closable ? '<button class="close" title="Close">Close</button>' : ""}
         </header>
         <div class="log"></div>
+        <div class="presets" hidden></div>
         <div class="thumbs"></div>
         <form>
           <input type="file" accept="image/*" capture="environment" multiple>
@@ -141,6 +152,7 @@ class OrchestraAgentChat extends HTMLElement {
       this._showClaim();
       return;
     }
+    this._showPresets(status, history.length > 0);
     if (history.length) {
       for (const m of history) {
         this._add(m.role, m.text + (m.photos ? `  [${m.photos} photo${m.photos > 1 ? "s" : ""}]` : ""));
@@ -148,21 +160,49 @@ class OrchestraAgentChat extends HTMLElement {
       return;
     }
     const waiting = status.open_items + status.waiting_devices;
+    const missing = (status.equipment || []).filter((e) => !e.found).map((e) => e.label);
+    const missingText = missing.length
+      ? ` I didn't find ${listWords(missing)} in your home yet. If you have any, pick it below and I'll help connect it.`
+      : "";
     this._add(
       "assistant",
-      waiting
+      (waiting
         ? `Hi! I can help finish setting up your home. ${waiting} thing${waiting > 1 ? "s are" : " is"} waiting for you. ` +
-            "I'll take you through them one at a time."
-        : "Hi! Everything I know about is set up. Ask me about any device you'd like to add."
+          "I'll take you through them one at a time."
+        : "Hi! Everything I know about is set up. Ask me about any device you'd like to add.") + missingText
     );
     const start = document.createElement("button");
     start.className = "btn start";
     start.textContent = waiting ? "Let's start" : "Look for devices";
     start.addEventListener("click", () => {
       start.remove();
-      this._send(waiting ? "Let's start. What needs me?" : "Can you check whether anything is waiting to be set up?");
+      this._send(waiting ? "Let's start. What needs me?" : "Can you check whether anything is waiting to be set up, and what equipment you haven't found?");
     });
     this._log.appendChild(start);
+  }
+
+  // Preset prompts: one tap starts the questions for a kind of equipment. Those the scan
+  // didn't find come first and stand out.
+  _showPresets(status, started) {
+    const row = this.shadowRoot.querySelector(".presets");
+    const equipment = [...(status.equipment || [])].sort((a, b) => a.found - b.found);
+    const presets = [];
+    if (status.open_items + status.waiting_devices && started) presets.push({ text: "Finish setup", send: "Let's carry on. What still needs me?" });
+    for (const e of equipment) presets.push({ text: e.preset, missing: !e.found });
+    if (equipment.length) presets.push({ text: "What's missing?" });
+    row.innerHTML = "";
+    for (const p of presets) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = `chip${p.missing ? " missing" : ""}`;
+      chip.textContent = p.text;
+      chip.addEventListener("click", () => {
+        this._log.querySelector(".start")?.remove();
+        this._send(p.send || p.text);
+      });
+      row.appendChild(chip);
+    }
+    row.hidden = !presets.length;
   }
 
   // "Make this home yours": the homeowner's own login replaces the shared Orchestra-Agent one.
@@ -170,6 +210,7 @@ class OrchestraAgentChat extends HTMLElement {
   _showClaim() {
     const chatForm = this.shadowRoot.querySelector("form.ask");
     chatForm.hidden = true;
+    this.shadowRoot.querySelector(".presets").hidden = true;
     const box = document.createElement("form");
     box.className = "claim";
     box.innerHTML = `
@@ -253,12 +294,12 @@ class OrchestraAgentChat extends HTMLElement {
     this._input.value = "";
     this._add("user", text + (photos.length ? `  [${photos.length} photo${photos.length > 1 ? "s" : ""}]` : ""));
     const working = this._add("note", "Working on it…");
-    this.shadowRoot.querySelector(".send").disabled = true;
+    this._setBusy(true);
     let unsub;
     const finish = () => {
       working.remove();
       this._busy = false;
-      this.shadowRoot.querySelector(".send").disabled = false;
+      this._setBusy(false);
       if (unsub) unsub();
     };
     try {
@@ -276,6 +317,10 @@ class OrchestraAgentChat extends HTMLElement {
       finish();
       this._add("error", "Couldn't reach the setup assistant. Try again.");
     }
+  }
+
+  _setBusy(busy) {
+    this.shadowRoot.querySelectorAll(".send, .chip").forEach((b) => (b.disabled = busy));
   }
 
   _bubble(role, text) {

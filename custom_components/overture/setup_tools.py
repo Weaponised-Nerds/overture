@@ -21,6 +21,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er, llm
 
 from .const import DOMAIN
+from .equipment_check import detect_equipment, equipment_report
 from .schema import to_field_list, vol
 
 SETUP_API_ID = "overture_setup"
@@ -51,6 +52,22 @@ SETUP_PROMPT = (
     "overture_assign_equipment, checking overture_get_equipment_assignments first so "
     "nothing is assigned twice. Solar has no Overture blueprint yet: name it, place it and "
     "label it. Entity ids stay as they are, so existing automations keep working. "
+    "Equipment the scan didn't find: once the setup list is done (or straight away when "
+    "nothing is waiting), call overture_check_equipment. For each kind it reports as not "
+    "found (or a missing part, such as a battery beside solar, or pool heating beside hot "
+    "water), ask its question, one kind at a time, and accept a plain no. When the person has "
+    "it, ask the brand (a photo of the label or the app they use is fine), then: for a "
+    "built-in integration, start it with overture_start_adding_integration and walk them "
+    "through the form; for a Marketplace one, tell them exactly what to search for in "
+    "Settings > Marketplace and to come back once it's downloaded and Home Assistant has "
+    "restarted, then start it the same way; for a heat pump with no integration, explain it "
+    "needs an electrician to fit a smart switch on its circuit, and check overture_list_entities "
+    "for one already there. If starting an integration fails, it is probably a Marketplace one. When the brand only connects through the maker's cloud with the person's app login, never take that login in the chat: send them to Settings > Devices & services > Add integration, search the brand and type it there themselves. "
+    "For a heat pump, always ask whether it heats hot water storage or the pool. Once the new "
+    "equipment shows up, name, place and assign it as above. The person can also pick a preset "
+    "in the drawer: 'Setup Solar / Battery', 'Setup EV charger', 'Setup air conditioning' or "
+    "'Setup heat pump' means start that kind's questions now, even if the scan found some; "
+    "'What's missing?' means run overture_check_equipment and go through what it didn't find. "
     "Community integrations, cards and themes come from Settings > Marketplace (it replaced "
     "HACS in Home Assistant 2026.11; HACS can't be installed any more). Overture keeps itself "
     "up to date until the Marketplace tracks it: use overture_check_updates and "
@@ -91,6 +108,7 @@ class OrchestraSetupAPI(llm.API):
                 MarkSetupItemDoneTool(),
                 ListDevicesTool(),
                 ListIntegrationsTool(),
+                CheckEquipmentTool(),
                 ListEntitiesTool(),
                 UpdateDeviceTool(),
                 UpdateEntityTool(),
@@ -301,6 +319,27 @@ class ListIntegrationsTool(_AdminTool):
                 if entry.domain not in ("overture", "backup", "go2rtc", "sun", "hassio")
             ]
         }
+
+
+class CheckEquipmentTool(_AdminTool):
+    name = "overture_check_equipment"
+    description = (
+        "Check which key energy equipment Home Assistant already has: solar and home battery, "
+        "EV charger, air conditioning, and heat pumps for hot water or the pool. For anything "
+        "not found it gives the question to ask the homeowner, and for every kind the common "
+        "brands with how each connects (a built-in integration you can start adding, a "
+        "Marketplace download the person installs, or a smart switch on its circuit)."
+    )
+
+    async def _async_run(self, hass: HomeAssistant, args: dict[str, Any]) -> dict[str, Any]:
+        return equipment_report(detect_home_equipment(hass))
+
+
+def detect_home_equipment(hass: HomeAssistant) -> dict[str, Any]:
+    """The equipment scan on this home's entities and set-up integrations."""
+    from .dashboard_installer import entity_infos
+
+    return detect_equipment(entity_infos(hass), {e.domain for e in hass.config_entries.async_entries()})
 
 
 class ListEntitiesTool(_AdminTool):
