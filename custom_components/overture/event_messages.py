@@ -76,10 +76,12 @@ def asset_lines(dispatch: Any, equipment: dict[str, list[str]]) -> list[str]:
     names = equipment.get("heat_pump") or []
     if names and "heat_pump" not in excluded:
         action = str(dispatch.heat_pump_action or "").upper()
+        # Conductor only says Boost or Coast; each heat pump's temperatures are its own
+        # (set in its automation), so Conductor's number is never quoted
         if dispatch.heat_pump_run_now:
-            lines.append(f"{_names(names)}: heats now, up to {dispatch.heat_pump_target_temp_c:g} °C.")
+            lines.append(f"{_names(names)}: boosts now at its own Boost setting, storing cheap energy as heat.")
         elif "COAST" in action:
-            lines.append(f"{_names(names)}: rests on the hot water already stored until the peak passes.")
+            lines.append(f"{_names(names)}: coasts on the heat already stored until the peak passes.")
 
     names = equipment.get("ev") or []
     if names and "ev" not in excluded:

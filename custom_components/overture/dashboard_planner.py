@@ -384,7 +384,11 @@ def _equipment_sections(
             cards.append(_tile(switch, "Power", grid_options={"columns": 6}))
         cards.append(_tile(heater, grid_options={"columns": 6} if switch else {"columns": 12}))
         if orch.get("overture_heat_pump_target_temp"):
-            cards.append(_tile(orch["overture_heat_pump_target_temp"], "Conductor target", grid_options={"columns": 6}))
+            # Boost, Coast or Normal: the temperatures are the heat pump's own
+            cards.append(_tile(
+                orch["overture_heat_pump_target_temp"], "Conductor", state_content="phase",
+                grid_options={"columns": 6},
+            ))
         temps = [e.entity_id for e in device if e.domain == "sensor" and _dc(e) == "temperature"][:3]
         cards += [_tile(t, grid_options={"columns": 6}) for t in temps]
         sections.append(cards)

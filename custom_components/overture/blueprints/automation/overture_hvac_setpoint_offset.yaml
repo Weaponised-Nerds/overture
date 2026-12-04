@@ -51,9 +51,18 @@ blueprint:
       name: Switch on for pre-heat and pre-cool
       description: >-
         Switch a unit that is off on (in heat or cool) for a Conductor pre-heat or
-        pre-cool, and back off when it ends. Only while nobody is home (by Home
-        Assistant's people): a unit that is already running keeps the household's own
-        setpoint. A unit switched off by hand during the event is left off.
+        pre-cool, and back off when it ends. A unit that is already running keeps the
+        household's own setpoint. A unit switched off by hand during the event is left off.
+      default: true
+      selector:
+        boolean: {}
+    only_when_away:
+      name: Only pre-cool and pre-heat when nobody is home
+      description: >-
+        Switch units on for a pre-cool or pre-heat only while everyone Home Assistant
+        tracks is away (with nobody tracked, Overture can't tell, so it doesn't). Turn this
+        off to pre-cool or pre-heat while people are home, for example in a home without
+        presence tracking, or for a demo.
       default: true
       selector:
         boolean: {}
@@ -110,4 +119,5 @@ actions:
       automation: "{{ this.entity_id }}"
       skip_when_off: !input skip_when_off
       turn_on_for_pre: !input turn_on_for_pre
+      only_when_away: !input only_when_away
       invert_shed_when_heating: !input invert_shed_when_heating
