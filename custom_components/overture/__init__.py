@@ -289,6 +289,12 @@ async def _async_start_rhythms(hass: Any) -> None:
     except Exception as err:  # the rest of Overture keeps working without solar soak
         _LOGGER.warning("Overture solar soak not started: %s", err)
     try:
+        from .household_profile import async_setup_household_profile
+
+        await async_setup_household_profile(hass)
+    except Exception as err:  # without it, every Conductor directive is followed as before
+        _LOGGER.warning("Overture household profile not started: %s", err)
+    try:
         from .appliance_reminders import async_setup_appliance_reminders
 
         await async_setup_appliance_reminders(hass)
@@ -377,6 +383,9 @@ async def async_unload_entry(hass: Any, entry: Any) -> bool:
         if reminders:
             reminders.async_stop()
         hass.data[DOMAIN].pop("solar_soak", None)
+        household = hass.data[DOMAIN].pop("household_profile", None)
+        if household:
+            household.async_stop()
         rhythms = hass.data[DOMAIN].get("rhythms")
         if rhythms:
             rhythms.async_stop()

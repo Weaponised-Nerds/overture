@@ -120,6 +120,11 @@ async def async_setup_entry(
         from .solar_soak_entities import SolarSoakSensor
 
         async_add_entities([SolarSoakSensor(soak)])
+    household = hass.data[DOMAIN].get("household_profile")
+    if household is not None:
+        from .household_entities import TariffSensor
+
+        async_add_entities([TariffSensor(household)])
 
 
 class OrchestraWEMOperationalDemandSensor(OrchestraBaseEntity, SensorEntity):

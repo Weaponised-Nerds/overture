@@ -227,6 +227,7 @@ def ws_status(hass: HomeAssistant, connection: websocket_api.ActiveConnection, m
             "waiting_devices": waiting,
             "claim_needed": bool(setup_agent and setup_agent.claim_needed),
             "equipment": equipment,
+            "tariff_set": bool(getattr(hass.data.get(DOMAIN, {}).get("household_profile"), "profile", None)),
         },
     )
 

@@ -37,7 +37,6 @@ try:
         DOMAIN,
         EVENT_ORCHESTRA_ASSET_DIRECTIVE,
         EVENT_ORCHESTRA_CONDUCTOR_DISPATCH,
-        FALLBACK_NGANGK_API_URL,
         SIGNAL_ENERGY_SOAK,
         SIGNAL_LOAD_SHED,
         SIGNAL_NORMAL_AUTO,
@@ -45,6 +44,15 @@ try:
         VALID_CONTROL_SIGNALS,
     )
     from .safety_guard import InProcessSafetyGuard
+    from .tariff_plan import (
+        INTENT_ADD,
+        INTENT_GRID_CHARGE,
+        INTENT_HOLD,
+        INTENT_NORMAL,
+        INTENT_SHED,
+        gate_intents,
+        period_at,
+    )
 except ImportError:
     from custom_components.overture.const import (
         ACTION_BATTERY_STORM_WATCH_HOLD,
@@ -64,7 +72,6 @@ except ImportError:
         DOMAIN,
         EVENT_ORCHESTRA_ASSET_DIRECTIVE,
         EVENT_ORCHESTRA_CONDUCTOR_DISPATCH,
-        FALLBACK_NGANGK_API_URL,
         SIGNAL_ENERGY_SOAK,
         SIGNAL_LOAD_SHED,
         SIGNAL_NORMAL_AUTO,
@@ -72,6 +79,15 @@ except ImportError:
         VALID_CONTROL_SIGNALS,
     )
     from custom_components.overture.safety_guard import InProcessSafetyGuard
+    from custom_components.overture.tariff_plan import (
+        INTENT_ADD,
+        INTENT_GRID_CHARGE,
+        INTENT_HOLD,
+        INTENT_NORMAL,
+        INTENT_SHED,
+        gate_intents,
+        period_at,
+    )
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -151,6 +167,11 @@ class OrchestraDispatchState:
     # The household skipped the current event: its assets run their normal schedule
     event_skipped: bool = False
 
+    # Persona and tariff gate (tariff_plan.py): assets this home doesn't follow, and why.
+    # Gated assets are also listed in excluded_assets, so they run their normal schedule.
+    persona: str = ""
+    gated_assets: dict[str, str] = field(default_factory=dict)
+
 
 @dataclass
 class OrchestraCoordinatorData:
@@ -199,6 +220,15 @@ class OrchestraDataUpdateCoordinator:
         # "Skip this event": frames with this control signal are held at the normal schedule
         # until a different signal arrives
         self.skipped_signal: str | None = None
+        # The household's tariff profile and persona (tariff_plan.normalise_profile), or None
+        # before they've answered: then every directive is followed, as before personas
+        self.profile: dict[str, Any] | None = None
+        # Spare solar right now (W), from solar soak, for the flat-tariff soak rule
+        self.spare_solar_hook: Callable[[], float | None] | None = None
+        self._last_payload: dict[str, Any] | None = None
+        self._gate_key: tuple | None = None
+        # The time a timer fired at, while regate() runs for it
+        self._now_override: datetime | None = None
 
     def effective_ac_offset(self) -> float:
         """The A/C setpoint offset after the household's comfort limits."""
@@ -250,9 +280,131 @@ class OrchestraDataUpdateCoordinator:
         disp.excluded_assets = []
         disp.event_skipped = True
 
+    # ------------------------------------------------------------------ persona gate
+    def _now_local(self) -> datetime:
+        if self._now_override is not None:
+            return self._now_override
+        try:
+            from homeassistant.util import dt as dt_util
+
+            return dt_util.now()
+        except ImportError:
+            return datetime.now()
+
+    def _intents(self) -> dict[str, str]:
+        """What the current directives ask of each asset (tariff_plan intents)."""
+        disp = self.data.dispatch
+        ev = (
+            INTENT_ADD if disp.ev_charge_now
+            else INTENT_SHED if disp.ev_target_amps < 16 or "PAUSE" in str(disp.ev_action).upper()
+            else INTENT_NORMAL
+        )
+        hp_action = str(disp.heat_pump_action).upper()
+        heat_pump = (
+            INTENT_ADD if disp.heat_pump_run_now
+            or (disp.control_signal == SIGNAL_ENERGY_SOAK and hp_action not in ("NORMAL", "STANDBY"))
+            else INTENT_SHED if "COAST" in hp_action
+            or (disp.control_signal == SIGNAL_LOAD_SHED and hp_action != "NORMAL")
+            else INTENT_NORMAL
+        )
+        hvac = (
+            INTENT_ADD if disp.ac_dispatch_mode in ("precool", "preheat")
+            else INTENT_SHED if disp.ac_dispatch_mode == "shed" or disp.ac_setpoint_offset_c > 0
+            else INTENT_NORMAL
+        )
+        battery = (
+            INTENT_GRID_CHARGE if disp.battery_charge_from_grid
+            else INTENT_HOLD if disp.home_battery_storm_watch or str(disp.battery_action).upper() not in (
+                "", "SELF_CONSUME", "SOLAR_SOAK", "NORMAL"
+            )
+            else INTENT_NORMAL
+        )
+        intents = {ASSET_EV: ev, ASSET_HEAT_PUMP: heat_pump, ASSET_HVAC: hvac, ASSET_HOME_BATTERY: battery}
+        excluded = set(disp.excluded_assets)
+        return {k: (INTENT_NORMAL if k in excluded else v) for k, v in intents.items()}
+
+    def active_assets(self) -> list[str]:
+        """Assets following a Conductor directive right now (after tranches, skips and the gate)."""
+        disp = self.data.dispatch
+        if disp.opted_out or disp.event_skipped or disp.control_signal not in (SIGNAL_ENERGY_SOAK, SIGNAL_LOAD_SHED):
+            return []
+        return [k for k, v in self._intents().items() if v != INTENT_NORMAL]
+
+    def _spare_solar_w(self) -> float | None:
+        if self.spare_solar_hook is None:
+            return None
+        try:
+            return self.spare_solar_hook()
+        except Exception:  # a refinement only
+            return None
+
+    def _apply_persona_gate(self) -> None:
+        """Return the assets this home's persona and tariff don't follow to their normal schedule."""
+        disp = self.data.dispatch
+        disp.persona = (self.profile or {}).get("persona", "")
+        if disp.opted_out or self.profile is None:
+            disp.gated_assets = {}
+            return
+        incentive = disp.incentive or {}
+        try:
+            incentive_c = float(incentive["aud_per_kwh"]) * 100 if incentive.get("aud_per_kwh") else None
+        except (TypeError, ValueError):
+            incentive_c = None
+        gated = gate_intents(
+            self.profile,
+            self._intents(),
+            self._now_local(),
+            incentive_c_kwh=incentive_c,
+            spare_solar_w=self._spare_solar_w(),
+        )
+        for asset, reason in gated.items():
+            self._apply_asset_normal(asset, reason)
+            if asset not in disp.excluded_assets:
+                disp.excluded_assets.append(asset)
+        disp.gated_assets = {**disp.gated_assets, **gated}
+
+    def _gate_context(self) -> tuple:
+        if self.profile is None:
+            return (None,)
+        return (repr(sorted(self.profile.items())), period_at(self.profile, self._now_local())["role"])
+
+    def set_profile(self, profile: dict[str, Any] | None) -> None:
+        """A new tariff profile or persona: re-run the current directives through the gate."""
+        self.profile = profile
+        self.regate(force=True)
+
+    def regate(self, force: bool = False, now: datetime | None = None) -> None:
+        """
+        Re-apply the current directives when the gate's answer may have changed: a new
+        profile, or the tariff moving into another period (the 3 pm peak). Called every
+        minute by the household profile manager; cheap when nothing changed.
+        """
+        self._now_override = now
+        try:
+            self._regate(force)
+        finally:
+            self._now_override = None
+
+    def _regate(self, force: bool) -> None:
+        key = self._gate_context()
+        if not force and key == self._gate_key:
+            return
+        self._gate_key = key
+        disp = self.data.dispatch
+        if disp.opted_out:
+            return
+        if disp.signal_source == "conductor_push" and self._last_payload is not None:
+            self.apply_conductor_dispatch(dict(self._last_payload), _replay=True)
+        elif disp.signal_source == "ngangk_autonomous":
+            self._evaluate_autonomous_dispatch()
+            self.async_update_listeners()
+        else:
+            self.async_update_listeners()
+
     def async_update_listeners(self) -> None:
         """Notify all registered entities of updated data."""
         self._apply_event_skip()
+        self._apply_persona_gate()
         for callback in list(self._listeners):
             try:
                 callback()
@@ -314,24 +466,14 @@ class OrchestraDataUpdateCoordinator:
         loop = asyncio.get_running_loop()
 
         def _sync_fetch() -> dict[str, Any]:
-            query = "?horizon=24&start=now"
-            urls = [f"{self.ngangk_api_url}{query}"]
-            if FALLBACK_NGANGK_API_URL and self.ngangk_api_url != FALLBACK_NGANGK_API_URL:
-                urls.append(f"{FALLBACK_NGANGK_API_URL}{query}")
-
-            last_err = None
-            for url in urls:
-                try:
-                    req = urllib.request.Request(
-                        url,
-                        headers={"User-Agent": "Overture-HA-Plugin/1.0", "Accept": "application/json"},
-                    )
-                    with urllib.request.urlopen(req, timeout=5.0) as resp:
-                        return json.loads(resp.read().decode("utf-8"))
-                except Exception as err:
-                    last_err = err
-                    continue
-            raise last_err or RuntimeError("No forecast URL accessible")
+            # One public forecast address (Conductor's dashboard route). No fallback to the keyed Ngangk API.
+            url = f"{self.ngangk_api_url}?horizon=24&start=now"
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Overture-HA-Plugin/1.0", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                return json.loads(resp.read().decode("utf-8"))
 
         try:
             payload = await loop.run_in_executor(None, _sync_fetch)
@@ -458,6 +600,8 @@ class OrchestraDataUpdateCoordinator:
 
         # Evaluate Ngangk autonomous signals
         mkt = self.data.market
+        disp.excluded_assets = []
+        disp.gated_assets = {}
         disp.signal_source = "ngangk_autonomous"
         disp.dispatch_id = f"auto_{mkt.trading_interval_idx}"
 
@@ -535,7 +679,7 @@ class OrchestraDataUpdateCoordinator:
             disp.battery_action = "SELF_CONSUME"
             disp.battery_reason = "Standard self-consumption"
 
-    def apply_conductor_dispatch(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def apply_conductor_dispatch(self, payload: dict[str, Any], _replay: bool = False) -> dict[str, Any]:
         """
         Processes an incoming dispatch push frame from the Conductor platform
         (via WebSocket or Webhook). Enforces safety guardrails and applies
@@ -552,6 +696,8 @@ class OrchestraDataUpdateCoordinator:
                 "dispatch_id": payload.get("dispatch_id", "unknown"),
             }
 
+        self._last_payload = dict(payload)
+        disp.gated_assets = {}
         dispatch_id = payload.get("dispatch_id", f"disp_{int(datetime.now(timezone.utc).timestamp())}")
         control_signal = payload.get("control_signal", SIGNAL_NORMAL_AUTO)
         reason = payload.get("reason", "Conductor central dispatch")
@@ -715,8 +861,8 @@ class OrchestraDataUpdateCoordinator:
             disp.battery_action = batt_dir.get("action", ACTION_BATTERY_STORM_WATCH_HOLD if storm_watch else "SELF_CONSUME")
             disp.battery_reason = batt_dir.get("reason", reason)
 
-        # Fire HA Bus Event if bus available
-        if hasattr(self.hass, "bus") and hasattr(self.hass.bus, "async_fire"):
+        # Fire HA Bus Event if bus available (not when re-applying the same frame to the gate)
+        if not _replay and hasattr(self.hass, "bus") and hasattr(self.hass.bus, "async_fire"):
             event_payload = {
                 "dispatch_id": dispatch_id,
                 "control_signal": control_signal,
@@ -859,6 +1005,8 @@ class OrchestraDataUpdateCoordinator:
         disp = self.data.dispatch
         disp.control_signal = mode
         disp.signal_source = "manual"
+        disp.excluded_assets = []
+        disp.gated_assets = {}
         disp.dispatch_id = f"manual_{int(datetime.now(timezone.utc).timestamp())}"
 
         if mode == SIGNAL_ENERGY_SOAK:

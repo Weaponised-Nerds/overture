@@ -86,13 +86,34 @@ SETUP_PROMPT = (
     "stopping or restarting one with overture_addon_action."
 )
 
+TARIFF_PROMPT = (
+    " Tariff and persona: once the equipment is set up (or when the person taps 'My tariff & "
+    "energy goal'), ask about their electricity plan, one question at a time, with short answer "
+    "choices: 1) who sends the power bill (Synergy, Horizon Power and which town, someone else); "
+    "2) which plan: Home Plan A1 (same price all day), Midday Saver (cheap 9 am-3 pm, dear 3-9 pm), "
+    "Midday Saver/A1 with EV Add On, a different time-of-use plan (ask its times and prices), or a "
+    "price that changes every half hour; not sure = A1, and they can read the plan name off a bill; "
+    "never ask for account logins; 3) how they're paid for exported solar: DEBS (10 c 3-9 pm, 2 c "
+    "other times), an older flat buyback (REBS) or nothing, and whether the inverter has an export "
+    "limit; 4) if there is a home battery, whether it is in a Virtual Power Plant: Synergy Battery "
+    "Rewards, another retailer's, or none (anyone who got the WA battery rebate had to join one). "
+    "Save each answer as you go with overture_set_tariff_profile; its reply carries the recommended "
+    "persona and why. Then 5) offer the two personas, recommended one first with that reason: "
+    "'Maximise Self-Consumption' (Overture runs the home on its own solar and battery and ignores "
+    "Conductor's signals) or 'Grid Optimisation / VPP Participant' (the same, plus Conductor's grid "
+    "signals, filtered so they never cost them money). Whatever they pick, on a time-of-use plan "
+    "Overture never runs extra load (EV, hot water, pre-cooling, pool) from the grid in the peak, and "
+    "a battery in a retailer's VPP is left to that VPP. Save the persona with "
+    "overture_set_tariff_profile; overture_get_tariff_profile shows what's saved. Prices change each "
+    "1 July: if prices_as_of is older than this year's 1 July, check the plan with them again."
+)
+
 SOLAR_SOAK_PROMPT = (
-    " Solar soak runs the home's flexible loads on spare solar, with or without Conductor. Once "
-    "solar (and any home battery) is set up, ask which tariff the home is on: flat, time of use, "
-    "or variable/wholesale (such as Amber). On flat and time-of-use tariffs Overture only uses "
-    "spare solar and never imports for loads like pool heating or pre-cooling; on a variable "
-    "tariff it may also run them when the price is cheap (ask what counts as cheap, 8 c/kWh by "
-    "default, and find the price sensor). Explain the default order for spare solar, EV > home "
+    " Solar soak runs the home's flexible loads on spare solar, with or without Conductor. It "
+    "takes the tariff from the saved tariff profile (ask the tariff questions first): flat = spare "
+    "solar only; time of use = spare solar, plus cheap grid power in the super off-peak window, "
+    "never the peak; variable = also from the grid at or below the cheap price (ask what counts as "
+    "cheap, 8 c/kWh by default, and save price_entity and cheap_price in the tariff profile). Explain the default order for spare solar, EV > home "
     "battery > hot water > aircon > pool heating, and ask if they want it different. Ask whether "
     "their inverter has an export limit (1.5 kW is common in WA). Then fill it with "
     "overture_assign_equipment kind solar_soak: entities = the grid power sensor, and settings for "
@@ -119,7 +140,7 @@ class OrchestraSetupAPI(llm.API):
     async def async_get_api_instance(self, llm_context: llm.LLMContext) -> llm.APIInstance:
         return llm.APIInstance(
             api=self,
-            api_prompt=SETUP_PROMPT + SOLAR_SOAK_PROMPT,
+            api_prompt=SETUP_PROMPT + TARIFF_PROMPT + SOLAR_SOAK_PROMPT,
             llm_context=llm_context,
             tools=[
                 GetSetupListTool(),
@@ -146,6 +167,8 @@ class OrchestraSetupAPI(llm.API):
                 SetAddonSettingsTool(),
                 AddonActionTool(),
                 GetSolarSoakTool(),
+                GetTariffProfileTool(),
+                SetTariffProfileTool(),
                 SetApplianceRemindersTool(),
             ],
         )
@@ -587,6 +610,73 @@ class GetSolarSoakTool(_AdminTool):
                 "bom_set_up": bool(hass.config_entries.async_entries("bureau_of_meteorology")),
             },
         }
+
+
+class GetTariffProfileTool(_AdminTool):
+    name = "overture_get_tariff_profile"
+    description = (
+        "The household's saved tariff profile and persona (plan, import and export periods with "
+        "c/kWh, export limit, VPP, the period in force now, the recommended persona and why), what "
+        "Overture isn't following from Conductor right now and why, and the choices "
+        "overture_set_tariff_profile accepts."
+    )
+
+    async def _async_run(self, hass: HomeAssistant, args: dict[str, Any]) -> dict[str, Any]:
+        from .tariff_plan import presets
+
+        manager = hass.data.get(DOMAIN, {}).get("household_profile")
+        coordinator = hass.data.get(DOMAIN, {}).get("coordinator")
+        dispatch = getattr(getattr(coordinator, "data", None), "dispatch", None)
+        return {
+            "profile": manager.describe() if manager else {"set": False},
+            "not_following_now": dict(getattr(dispatch, "gated_assets", {}) or {}),
+            "choices": presets(),
+        }
+
+
+class SetTariffProfileTool(_AdminTool):
+    name = "overture_set_tariff_profile"
+    description = (
+        "Save the household's answers about their electricity plan and how Overture should run the "
+        "home; only the fields given change. persona: self_consumption or grid_optimisation. plan: "
+        "synergy_a1, synergy_midday_saver, synergy_ev_add_on, custom_flat (+ flat_c_kwh), "
+        "custom_time_of_use (+ periods: [{name, start 'HH:MM', end 'HH:MM', c_kwh, role peak|shoulder|"
+        "cheap|overnight (optional)}]) or variable (+ price_entity, cheap_price c/kWh). export: debs, "
+        "rebs, none or custom (+ export_periods like periods). export_limit_w: watts (0 = none known). "
+        "vpp: none, synergy_battery_rewards, other_retailer (+ vpp_name) or conductor. trial_house: "
+        "true for Overture trial homes. Returns the saved profile with the recommended persona."
+    )
+    parameters = vol.Schema(
+        {
+            vol.Optional("persona"): str,
+            vol.Optional("plan"): str,
+            vol.Optional("flat_c_kwh"): vol.Coerce(float),
+            vol.Optional("periods"): [dict],
+            vol.Optional("export"): str,
+            vol.Optional("export_periods"): [dict],
+            vol.Optional("export_limit_w"): vol.Coerce(float),
+            vol.Optional("vpp"): str,
+            vol.Optional("vpp_name"): str,
+            vol.Optional("cheap_price"): vol.Coerce(float),
+            vol.Optional("price_entity"): str,
+            vol.Optional("trial_house"): bool,
+        }
+    )
+
+    async def _async_run(self, hass: HomeAssistant, args: dict[str, Any]) -> dict[str, Any]:
+        from .tariff_plan import EXPORTS, PERSONAS, PLANS, VPPS
+
+        manager = hass.data.get(DOMAIN, {}).get("household_profile")
+        if manager is None:
+            return {"error": "Overture's household profile isn't running; restart Home Assistant and try again."}
+        for key, allowed in (("persona", PERSONAS), ("plan", PLANS), ("export", EXPORTS), ("vpp", VPPS)):
+            if key in args and args[key] not in allowed:
+                return {"error": f"{key} must be one of: {', '.join(allowed)}"}
+        if args.get("plan") == "custom_flat" and args.get("flat_c_kwh") is None and not (manager.profile or {}).get("flat_c_kwh"):
+            return {"error": "A custom flat plan needs flat_c_kwh (its price in c/kWh)."}
+        if args.get("plan") == "custom_time_of_use" and not args.get("periods") and not (manager.profile or {}).get("periods"):
+            return {"error": "A custom time-of-use plan needs its periods (name, start, end, c_kwh)."}
+        return {"saved": await manager.async_set(args)}
 
 
 class SetApplianceRemindersTool(_AdminTool):

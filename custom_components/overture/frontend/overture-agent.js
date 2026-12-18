@@ -190,6 +190,7 @@ class OrchestraAgentChat extends HTMLElement {
     if (status.open_items + status.waiting_devices && started) presets.push({ text: "Finish setup", send: "Let's carry on. What still needs me?" });
     for (const e of equipment) presets.push({ text: e.preset, missing: !e.found });
     if (equipment.length) presets.push({ text: "What's missing?" });
+    if ("tariff_set" in status) presets.push({ text: "My tariff & energy goal", missing: !status.tariff_set });
     row.innerHTML = "";
     for (const p of presets) {
       const chip = document.createElement("button");

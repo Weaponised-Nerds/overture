@@ -18,7 +18,10 @@ battery is nearly full or the sun is strong enough for both.
 Tariffs
 - Flat and time-of-use tariffs: self-consumption only. A load Overture starts never
   pulls from the grid or drains the home battery: when spare solar runs short, the last
-  load in the order is stopped first.
+  load in the order is stopped first. One exception: on a time-of-use plan with a cheap
+  daytime window (Synergy Midday Saver's 9 am to 3 pm super off-peak), the household
+  profile sets `grid_ok_now` and loads may top up from the grid then, because that power
+  is cheaper than anything later in the day. Never in the peak.
 - Variable (wholesale) tariffs, such as Amber: as above, plus every eligible load may run
   from the grid while the price is at or below the household's cheap price.
 
@@ -294,7 +297,7 @@ def plan_soak(
     ours_w = sum(load.drawing_w for load in loads.values() if load.ours)
     spare = -meters.grid_w + meters.battery_w + ours_w
 
-    grid_ok = (
+    grid_ok = bool(s.get("grid_ok_now")) or (
         s.get("tariff") == TARIFF_VARIABLE
         and meters.price is not None
         and meters.price <= float(s["cheap_price"])

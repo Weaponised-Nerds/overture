@@ -30,6 +30,9 @@ try:
         LOAD_HOT_WATER,
         LOAD_POOL_HEATING,
         LOADS,
+        TARIFF_FLAT,
+        TARIFF_TIME_OF_USE,
+        TARIFF_VARIABLE,
         TARIFFS,
         LoadState,
         Memory,
@@ -43,6 +46,7 @@ try:
         plan_soak,
         to_watts,
     )
+    from .tariff_plan import KIND_FLAT, KIND_TOU, KIND_VARIABLE, soak_grid_ok, tariff_kind
 except ImportError:
     from custom_components.overture.const import DOMAIN, SIGNAL_ENERGY_SOAK, SIGNAL_LOAD_SHED
     from custom_components.overture.solar_soak_plan import (
@@ -52,6 +56,9 @@ except ImportError:
         LOAD_HOT_WATER,
         LOAD_POOL_HEATING,
         LOADS,
+        TARIFF_FLAT,
+        TARIFF_TIME_OF_USE,
+        TARIFF_VARIABLE,
         TARIFFS,
         LoadState,
         Memory,
@@ -65,6 +72,7 @@ except ImportError:
         plan_soak,
         to_watts,
     )
+    from custom_components.overture.tariff_plan import KIND_FLAT, KIND_TOU, KIND_VARIABLE, soak_grid_ok, tariff_kind
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -110,6 +118,8 @@ class SolarSoakEngine:
         self._weather: Weather = Weather()
         self._weather_at: datetime | None = None
         self._listeners: list[Callable[[], None]] = []
+        # When `last` was worked out (the household profile reads spare solar from it)
+        self.last_step_at: datetime | None = None
 
     # ---------------------------------------------------------------- state
     def _now(self) -> datetime:
@@ -165,8 +175,29 @@ class SolarSoakEngine:
         if dispatch is None or dispatch.opted_out:
             return None
         if dispatch.control_signal in (SIGNAL_ENERGY_SOAK, SIGNAL_LOAD_SHED):
+            # Only pause while some equipment actually follows the event: under Maximise
+            # Self-Consumption (or outside the tranche) solar soak keeps running
+            active = getattr(coordinator, "active_assets", None)
+            if callable(active) and not active():
+                return None
             return dispatch.control_signal
         return None
+
+    def _apply_household_profile(self, settings: dict[str, Any], data: dict[str, Any], now: datetime) -> None:
+        """The household's tariff answers win over the blueprint's own tariff inputs."""
+        household = self.hass.data.get(DOMAIN, {}).get("household_profile")
+        profile = getattr(household, "profile", None)
+        if not profile:
+            return
+        kind = tariff_kind(profile)
+        settings["tariff"] = {KIND_FLAT: TARIFF_FLAT, KIND_TOU: TARIFF_TIME_OF_USE, KIND_VARIABLE: TARIFF_VARIABLE}[kind]
+        settings["grid_ok_now"] = soak_grid_ok(profile, now)
+        if kind == KIND_VARIABLE:
+            settings["cheap_price"] = profile.get("cheap_price", settings["cheap_price"])
+            if not data.get("price_entity") and profile.get("price_entity"):
+                data["price_entity"] = profile["price_entity"]
+        if profile.get("export_limit_w") and not data.get("export_limit_w"):
+            settings["export_limit_w"] = profile["export_limit_w"]
 
     # ---------------------------------------------------------------- reading the home
     def _power(self, entity_id: str | None, *, invert: bool = False) -> float | None:
@@ -315,6 +346,7 @@ class SolarSoakEngine:
         settings.update({k: data[k] for k in SETTING_INPUTS if k in data and data[k] not in (None, "")})
         if settings.get("tariff") not in TARIFFS:
             settings["tariff"] = DEFAULT_SOAK_SETTINGS["tariff"]
+        self._apply_household_profile(settings, data, now)
 
         if not self.enabled:
             self.status = "Off"
@@ -367,6 +399,7 @@ class SolarSoakEngine:
             "solar_w": round(meters.solar_w) if meters.solar_w is not None else None,
             "price_c_kwh": meters.price,
             "tariff": settings["tariff"],
+            "grid_ok_now": bool(settings.get("grid_ok_now")),
             "order": describe_order(plan.order),
             "curtailed": plan.curtailed,
             "forecast_max_c": weather.forecast_max_c,
@@ -378,6 +411,7 @@ class SolarSoakEngine:
                 for k, d in plan.decisions.items()
             },
         }
+        self.last_step_at = now
         if actions:
             _LOGGER.info("Overture solar soak: %s (%s)", actions, self.last)
         self._changed()

@@ -37,6 +37,11 @@ async def async_setup_entry(
     """Set up Overture select entities from a config entry."""
     coordinator: OrchestraDataUpdateCoordinator = hass.data[DOMAIN]["coordinator"]
     async_add_entities([OrchestraConductorDispatchModeSelect(coordinator)])
+    household = hass.data[DOMAIN].get("household_profile")
+    if household is not None:
+        from .household_entities import PersonaSelect
+
+        async_add_entities([PersonaSelect(household)])
 
 
 class OrchestraConductorDispatchModeSelect(OrchestraBaseEntity, SelectEntity):
