@@ -11,7 +11,7 @@ work from the first minute. Then, once Home Assistant's own discovery has settle
 3. sorts devices into rooms and labels them by kind of equipment,
 4. fills the Conductor asset blueprints with the matching entities,
    then lays out the Overture dashboard from that equipment (dashboard_installer.py),
-5. retires the image's shared agent credentials: the Orchestra-Agent account gets a random
+5. retires the image's shared agent credentials: the Overture setup account (login orchestra-agent) gets a random
    password nobody knows, and a fresh long-lived token (written to
    `<config>/orchestra_agent_token.txt`) replaces the one baked into the image.
 
@@ -66,6 +66,9 @@ SETUP_STATE_KEY = "overture.setup"
 STORAGE_VERSION = 1
 
 AGENT_USERNAME = "orchestra-agent"
+# What Home Assistant shows for the agent account ("Welcome Overture"); boxes built before
+# 0.11.1 named it Orchestra-Agent and are renamed when Home Assistant starts
+AGENT_DISPLAY_NAME = "Overture"
 ONBOARDING_INTEGRATIONS = ("google_translate", "met", "radio_browser", "shopping_list")
 
 # How long to let Home Assistant's discovery run before the agent takes over
@@ -142,6 +145,7 @@ class OrchestraSetupAgent:
             self._task.cancel()
 
     async def _async_first_run(self) -> None:
+        await self._async_rename_agent_user()
         if not self.state.get("completed_at"):
             created = await self.async_create_logins()
             if created:
@@ -420,7 +424,7 @@ class OrchestraSetupAgent:
 
     async def async_claim(self, name: str, username: str, password: str) -> str:
         """
-        The homeowner takes over a fresh box from the shared Orchestra-Agent account.
+        The homeowner takes over a fresh box from the shared Overture setup account.
 
         Creates their admin login and person, then retires the image's agent password and
         token, and signs the agent's browser sessions out, so the next login is theirs.
@@ -482,6 +486,16 @@ class OrchestraSetupAgent:
             if user.is_active and any(c.data.get("username") in usernames for c in user.credentials)
         ]
 
+    async def _async_rename_agent_user(self) -> None:
+        """Show the agent account as Overture, not the pre-rename Orchestra-Agent."""
+        try:
+            user = await self._async_agent_user()
+            # Only the image's old name: a name someone chose themselves is theirs
+            if user is not None and user.name == "Orchestra-Agent":
+                await self.hass.auth.async_update_user(user, name=AGENT_DISPLAY_NAME)
+        except Exception as err:  # cosmetic only
+            _LOGGER.debug("Overture agent account not renamed: %s", err)
+
     async def _async_agent_user(self) -> Any:
         for user in await self.hass.auth.async_get_users():
             if any(c.data.get("username") == AGENT_USERNAME for c in user.credentials):
@@ -502,7 +516,7 @@ class OrchestraSetupAgent:
                     PUNCH_NO_USERS,
                     "Create your own login",
                     "Open the Overture Assistant tab and choose 'Make this home yours' to create your own "
-                    "login. Until then this box still uses the shared Orchestra-Agent sign-in.",
+                    "login. Until then this box still uses the shared Overture setup sign-in.",
                 ),
             )
             return
@@ -712,7 +726,7 @@ class OrchestraSetupAgent:
         if users:
             lines.append("Created logins: " + ", ".join(users) + ".")
         if self.state.get("users_done"):
-            lines.append("The Orchestra-Agent password and token from the image have been replaced.")
+            lines.append("The Overture setup account's password and token from the image have been replaced.")
         open_items = self.open_items
         if open_items:
             lines.append(

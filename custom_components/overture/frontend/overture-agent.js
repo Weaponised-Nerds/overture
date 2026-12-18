@@ -206,7 +206,7 @@ class OrchestraAgentChat extends HTMLElement {
     row.hidden = !presets.length;
   }
 
-  // "Make this home yours": the homeowner's own login replaces the shared Orchestra-Agent one.
+  // "Make this home yours": the homeowner's own login replaces the shared Overture setup one.
   // This form goes straight to Home Assistant's login store, never to the assistant.
   _showClaim() {
     const chatForm = this.shadowRoot.querySelector("form.ask");
