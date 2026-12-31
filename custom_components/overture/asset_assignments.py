@@ -224,6 +224,26 @@ def describe_assignments(automations: list[Any]) -> list[dict[str, Any]]:
     return out
 
 
+def check_zoned_units(entities: list[str], climates: dict[str, tuple[str | None, str | None]]) -> None:
+    """
+    Refuse a zoned system's main unit in the air conditioning list.
+
+    `climates` maps every climate entity to (config entry id, device class). Integrations such as
+    AirTouch mark the main unit "ac" and its zones "zone"; the unit's setpoint follows its zones,
+    so drifting both fights itself. Raises AssignmentError naming the zones to use instead.
+    """
+    for entity_id in entities:
+        entry_id, device_class = climates.get(entity_id, (None, None))
+        if device_class != "ac" or entry_id is None:
+            continue
+        zones = sorted(e for e, (eid, dc) in climates.items() if eid == entry_id and dc == "zone")
+        if zones:
+            raise AssignmentError(
+                f"{entity_id} is the main unit of a zoned system, and its setpoint follows its zones. "
+                f"List the zone climates instead and leave out the main units: {', '.join(zones)}."
+            )
+
+
 def apply_assignment(
     automations: list[Any],
     kind_name: str,

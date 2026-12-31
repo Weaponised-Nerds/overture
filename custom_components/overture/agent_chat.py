@@ -28,7 +28,7 @@ from homeassistant.helpers.storage import Store
 from .const import DOMAIN
 from .schema import to_openapi, vol
 from .equipment_check import equipment_summary
-from .setup_tools import SETUP_API_ID, SETUP_PROMPT, SOLAR_SOAK_PROMPT, detect_home_equipment
+from .setup_tools import SETUP_API_ID, SETUP_PROMPT, SOLAR_SOAK_PROMPT, TARIFF_PROMPT, detect_home_equipment
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -40,19 +40,36 @@ RELAY_TIMEOUT = aiohttp.ClientTimeout(total=300)
 
 SYSTEM_PROMPT = (
     SETUP_PROMPT
+    + TARIFF_PROMPT
     + SOLAR_SOAK_PROMPT
     + " You are the Overture setup assistant, shown in a chat drawer inside Home Assistant. "
     "Keep replies short: a few sentences, plain words, no tables. The person can attach "
-    "photos from their phone camera. When there is nothing left to do, say so."
+    "photos from their phone camera. When there is nothing left to do, say so. "
+    "The drawer opens from an 'Overture Assistant' tab on the right edge of every page. Once "
+    "setup is done the person can hide that tab for the whole home (handy on wall tablets and "
+    "kiosk screens) with the 'Hide tab' button in the chat header, or ask you to: use "
+    "overture_set_assistant_tab. The chat itself is still there: 'Overture Assistant' in Home "
+    "Assistant's left-hand menu (on a phone, open the menu with the button at the top left), or "
+    "the address /overture-setup. 'Show tab' at the top of that page, or asking you, brings the tab back."
 )
+
+TAB_HIDDEN_NOTE = (
+    "Done: the Overture Assistant tab is now hidden on every screen in this home. I'm still here "
+    "whenever you need me: open **Overture Assistant** in Home Assistant's left-hand menu (the robot "
+    "icon; on a phone, tap the menu button at the top left first), or go to **/overture-setup**. "
+    "To bring the tab back, tap **Show tab** at the top of that page, or just ask me."
+)
+TAB_SHOWN_NOTE = "The Overture Assistant tab is back on the right edge of every page."
 
 
 class OrchestraChatAgent:
     """Runs one conversation per Home Assistant user."""
 
-    def __init__(self, hass: HomeAssistant, box_id: str) -> None:
+    def __init__(self, hass: HomeAssistant, box_id: str, store: Store | None = None, data: dict[str, Any] | None = None) -> None:
         self.hass = hass
         self.box_id = box_id
+        self._store = store
+        self._data = data if data is not None else {"box_id": box_id}
         self._conversations: dict[str, list[dict[str, Any]]] = {}
         self._transcripts: dict[str, list[dict[str, Any]]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -64,7 +81,22 @@ class OrchestraChatAgent:
         if not data.get("box_id"):
             data["box_id"] = uuid.uuid4().hex
             await store.async_save(data)
-        return cls(hass, data["box_id"])
+        return cls(hass, data["box_id"], store, data)
+
+    @property
+    def tab_hidden(self) -> bool:
+        """Whether the right-edge tab is hidden. One setting for the whole box, so a wall
+        tablet signed in as someone else hides it too."""
+        return bool(self._data.get("tab_hidden"))
+
+    async def async_set_tab_hidden(self, hidden: bool, user_id: str | None = None) -> None:
+        self._data["tab_hidden"] = bool(hidden)
+        if self._store is not None:
+            await self._store.async_save(self._data)
+        if user_id is not None:  # the how-to-find-me-again note, written without a model call
+            self._transcripts.setdefault(user_id, []).append(
+                {"role": "assistant", "text": TAB_HIDDEN_NOTE if hidden else TAB_SHOWN_NOTE}
+            )
 
     def transcript(self, user_id: str) -> list[dict[str, Any]]:
         return self._transcripts.get(user_id, [])
@@ -201,6 +233,7 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_reset)
     websocket_api.async_register_command(hass, ws_send)
     websocket_api.async_register_command(hass, ws_claim)
+    websocket_api.async_register_command(hass, ws_tab)
 
 
 def _agent(hass: HomeAssistant) -> OrchestraChatAgent | None:
@@ -223,6 +256,7 @@ def ws_status(hass: HomeAssistant, connection: websocket_api.ActiveConnection, m
         msg["id"],
         {
             "available": _agent(hass) is not None,
+            "tab_hidden": bool(_agent(hass) and _agent(hass).tab_hidden),
             "open_items": open_items,
             "waiting_devices": waiting,
             "claim_needed": bool(setup_agent and setup_agent.claim_needed),
@@ -238,6 +272,21 @@ def ws_status(hass: HomeAssistant, connection: websocket_api.ActiveConnection, m
 def ws_history(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
     agent = _agent(hass)
     connection.send_result(msg["id"], {"messages": agent.transcript(connection.user.id) if agent else []})
+
+
+@websocket_api.websocket_command({vol.Required("type"): "overture/agent/tab", vol.Required("hidden"): bool})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_tab(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Hide or show the right-edge tab for the whole box; the reply carries the note to show."""
+    agent = _agent(hass)
+    if agent is None:
+        connection.send_error(msg["id"], "not_ready", "The Overture assistant is not running.")
+        return
+    await agent.async_set_tab_hidden(msg["hidden"], connection.user.id)
+    connection.send_result(
+        msg["id"], {"tab_hidden": agent.tab_hidden, "note": TAB_HIDDEN_NOTE if agent.tab_hidden else TAB_SHOWN_NOTE}
+    )
 
 
 @websocket_api.websocket_command({vol.Required("type"): "overture/agent/reset"})

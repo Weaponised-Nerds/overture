@@ -170,6 +170,7 @@ class OrchestraSetupAPI(llm.API):
                 GetTariffProfileTool(),
                 SetTariffProfileTool(),
                 SetApplianceRemindersTool(),
+                SetAssistantTabTool(),
             ],
         )
 
@@ -562,10 +563,21 @@ class AssignEquipmentTool(_AdminTool):
     )
 
     async def _async_run(self, hass: HomeAssistant, args: dict[str, Any]) -> dict[str, Any]:
-        from .asset_assignments import AssignmentError, apply_assignment, automations_path
+        from .asset_assignments import AssignmentError, apply_assignment, automations_path, check_zoned_units
 
         def domain_of(entity_id: str) -> str | None:
             return entity_id.split(".", 1)[0] if hass.states.get(entity_id) else None
+
+        if args["kind"] == "air_conditioning":
+            climates = {
+                e.entity_id: (e.config_entry_id, e.device_class or e.original_device_class)
+                for e in er.async_get(hass).entities.values()
+                if e.domain == "climate"
+            }
+            try:
+                check_zoned_units(list(args["entities"]), climates)
+            except AssignmentError as err:
+                return {"error": str(err)}
 
         return await _async_edit_automations(
             hass,
@@ -720,6 +732,23 @@ class RemoveEquipmentAssignmentTool(_AdminTool):
             AssignmentError,
             automations_path(hass),
         )
+
+
+class SetAssistantTabTool(_AdminTool):
+    name = "overture_set_assistant_tab"
+    description = (
+        "Hide or show the 'Overture Assistant' tab on the right edge of every Home Assistant page, "
+        "for the whole home. When hiding it, tell the person the chat stays in the left-hand menu "
+        "as 'Overture Assistant' (or at /overture-setup). The change shows within a minute."
+    )
+    parameters = vol.Schema({vol.Required("visible"): bool})
+
+    async def _async_run(self, hass: HomeAssistant, args: dict[str, Any]) -> dict[str, Any]:
+        agent = hass.data.get(DOMAIN, {}).get("chat_agent")
+        if agent is None:
+            return {"error": "The Overture assistant is not running."}
+        await agent.async_set_tab_hidden(not args["visible"])
+        return {"tab_visible": not agent.tab_hidden}
 
 
 class CheckUpdatesTool(_AdminTool):

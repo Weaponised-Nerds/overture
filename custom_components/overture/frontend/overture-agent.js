@@ -99,6 +99,7 @@ class OrchestraAgentChat extends HTMLElement {
       <div class="chat">
         <header>
           <h2>Overture Assistant</h2>
+          <button class="tabtoggle" hidden></button>
           <button class="reset" title="Start a new conversation">New chat</button>
           ${closable ? '<button class="close" title="Close">Close</button>' : ""}
         </header>
@@ -131,6 +132,7 @@ class OrchestraAgentChat extends HTMLElement {
     root.querySelector(".photo").addEventListener("click", () => this._file.click());
     this._file.addEventListener("change", () => this._addPhotos());
     root.querySelector(".reset").addEventListener("click", () => this._reset());
+    root.querySelector(".tabtoggle").addEventListener("click", () => this._toggleTab());
     if (closable) {
       root.querySelector(".close").addEventListener("click", () => this.dispatchEvent(new CustomEvent("close")));
     }
@@ -148,6 +150,7 @@ class OrchestraAgentChat extends HTMLElement {
       this._add("error", "The setup assistant isn't available. Restart Home Assistant after updating Overture.");
       return;
     }
+    this._showTabToggle(status.tab_hidden, status.claim_needed);
     if (status.claim_needed) {
       this._showClaim();
       return;
@@ -179,6 +182,31 @@ class OrchestraAgentChat extends HTMLElement {
       this._send(waiting ? "Let's start. What needs me?" : "Can you check whether anything is waiting to be set up, and what equipment you haven't found?");
     });
     this._log.appendChild(start);
+  }
+
+  // "Hide tab" / "Show tab": the right-edge tab is one setting for the whole home, so a wall
+  // tablet or kiosk screen stays clean whoever is signed in. The chat stays in the sidebar.
+  _showTabToggle(hidden, claimNeeded) {
+    this._tabHidden = !!hidden;
+    const button = this.shadowRoot.querySelector(".tabtoggle");
+    button.textContent = hidden ? "Show tab" : "Hide tab";
+    button.title = hidden
+      ? "Show the Overture Assistant tab on every page again"
+      : "Hide the Overture Assistant tab on every page. The chat stays in the left-hand menu.";
+    button.hidden = !!claimNeeded;
+  }
+
+  async _toggleTab() {
+    if (this._busy) return;
+    try {
+      const { tab_hidden, note } = await this._hass.callWS({ type: "overture/agent/tab", hidden: !this._tabHidden });
+      this._showTabToggle(tab_hidden, false);
+      this._log.querySelector(".start")?.remove();
+      this._add("assistant", note);
+      this.dispatchEvent(new CustomEvent("tab-changed", { detail: { hidden: tab_hidden }, bubbles: true, composed: true }));
+    } catch (err) {
+      this._add("error", "That didn't work. Try again.");
+    }
   }
 
   // Preset prompts: one tap starts the questions for a kind of equipment. Those the scan
@@ -312,7 +340,10 @@ class OrchestraAgentChat extends HTMLElement {
           if (event.type === "text") this._log.insertBefore(this._bubble("assistant", event.text), working);
           else if (event.type === "tool") working.textContent = "Checking Home Assistant…";
           else if (event.type === "error") this._log.insertBefore(this._bubble("error", event.text), working);
-          else if (event.type === "done") finish();
+          else if (event.type === "done") {
+            finish();
+            this._refreshTabToggle(); // the assistant may have hidden or shown the tab
+          }
           this._log.scrollTop = this._log.scrollHeight;
         },
         { type: "overture/agent/send", text, images: photos.map(({ media_type, data }) => ({ media_type, data })) }
@@ -323,8 +354,18 @@ class OrchestraAgentChat extends HTMLElement {
     }
   }
 
+  async _refreshTabToggle() {
+    try {
+      const status = await this._hass.callWS({ type: "overture/agent/status" });
+      if (!!status.tab_hidden !== this._tabHidden) {
+        this._showTabToggle(status.tab_hidden, status.claim_needed);
+        this.dispatchEvent(new CustomEvent("tab-changed", { detail: { hidden: !!status.tab_hidden }, bubbles: true, composed: true }));
+      }
+    } catch (err) {}
+  }
+
   _setBusy(busy) {
-    this.shadowRoot.querySelectorAll(".send, .chip").forEach((b) => (b.disabled = busy));
+    this.shadowRoot.querySelectorAll(".send, .chip, .tabtoggle").forEach((b) => (b.disabled = busy));
   }
 
   _bubble(role, text) {
@@ -399,6 +440,8 @@ customElements.get("overture-agent-panel") || customElements.define("overture-ag
     const drawer = shadow.querySelector(".drawer");
     const chat = shadow.querySelector("overture-agent-chat");
     const onPanel = () => location.pathname.startsWith("/overture-setup");
+    let tabHidden = false; // set for the whole home from the chat's "Hide tab" button
+    const tabShouldHide = () => tabHidden || onPanel() || drawer.classList.contains("open");
     const open = () => {
       chat.hass = getHass();
       drawer.classList.add("open");
@@ -406,16 +449,23 @@ customElements.get("overture-agent-panel") || customElements.define("overture-ag
     };
     const close = () => {
       drawer.classList.remove("open");
-      tab.hidden = onPanel();
+      tab.hidden = tabShouldHide();
     };
     tab.addEventListener("click", open);
     chat.addEventListener("close", close);
+    // From this drawer's chat or the sidebar panel's (the event crosses shadow roots)
+    window.addEventListener("tab-changed", (ev) => {
+      tabHidden = ev.detail.hidden;
+      tab.hidden = tabShouldHide();
+      if (ev.composedPath()[0] !== chat && chat.shadowRoot.querySelector(".tabtoggle")) chat._showTabToggle(tabHidden, false);
+    });
 
     let claimShown = false;
     const refresh = async () => {
-      tab.hidden = onPanel() || drawer.classList.contains("open");
       try {
         const status = await getHass().callWS({ type: "overture/agent/status" });
+        tabHidden = !!status.tab_hidden && !status.claim_needed;
+        tab.hidden = tabShouldHide();
         const waiting = status.open_items + status.waiting_devices;
         badge.hidden = !waiting && !status.claim_needed;
         badge.textContent = status.claim_needed ? "!" : waiting;
@@ -424,7 +474,8 @@ customElements.get("overture-agent-panel") || customElements.define("overture-ag
         try { greeted = localStorage.getItem("overture-agent-greeted") === "1"; } catch (err) {}
         // and once per page load until someone has made the home theirs
         const claimDue = status.claim_needed && !claimShown;
-        if ((claimDue || (status.open_items && !greeted)) && !onPanel() && !drawer.classList.contains("open")) {
+        // (not when the tab is hidden: that home has said it doesn't want the pop-up)
+        if ((claimDue || (status.open_items && !greeted && !tabHidden)) && !onPanel() && !drawer.classList.contains("open")) {
           claimShown = claimShown || status.claim_needed;
           if (!status.claim_needed) {
             try { localStorage.setItem("overture-agent-greeted", "1"); } catch (err) {}
@@ -437,7 +488,7 @@ customElements.get("overture-agent-panel") || customElements.define("overture-ag
     };
     refresh();
     setInterval(refresh, 60000);
-    window.addEventListener("location-changed", () => (tab.hidden = onPanel() || drawer.classList.contains("open")));
+    window.addEventListener("location-changed", () => (tab.hidden = tabShouldHide()));
   };
   start();
 })();
