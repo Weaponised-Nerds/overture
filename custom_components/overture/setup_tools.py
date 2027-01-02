@@ -781,7 +781,8 @@ class SetRemoteAccessTool(_AdminTool):
         "Turn Overture remote access on or off, and allow or stop use from outside Australia (travel). "
         "Only call this after the person has said yes to it in this chat. Turning it on can come back with "
         "problems to fix first (two-step sign-in for each person, finishing the claim, or a Home Assistant "
-        "setting that needs a restart): explain them plainly. For the setting and restart, point the person to "
+        "setting that needs a restart): explain them plainly. Two-step sign-in is only for the household's own "
+        "logins; never tell anyone to sign in as the 'Overture' setup account, which nobody has the password for. For the setting and restart, point the person to "
         "the 'Remote access' link under this chat's header, which has a button for it."
     )
     parameters = vol.Schema({vol.Required("enabled"): bool, vol.Optional("travel"): bool})

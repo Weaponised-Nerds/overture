@@ -109,17 +109,48 @@ class RemoteAccess:
 
     @property
     def local_base(self) -> str:
-        http = getattr(self.hass, "http", None)
-        port = getattr(http, "server_port", None) or 8123
-        scheme = "https" if getattr(http, "ssl_certificate", None) else "http"
+        """
+        Where this Home Assistant listens, from the running config (hass.config.api).
+
+        Overture images serve Home Assistant on port 80, not 8123. An earlier version read a
+        port attribute the HTTP server doesn't have, fell back to 8123 and found nothing there,
+        so the proxy check never passed and visitors could never have been forwarded.
+        """
+        api = getattr(self.hass.config, "api", None)
+        port = getattr(api, "port", None) or 8123
+        scheme = "https" if getattr(api, "use_ssl", False) else "http"
         return f"{scheme}://127.0.0.1:{port}"
 
+    def _setup_account_retired(self) -> bool:
+        """
+        True once the claim replaced the image's shared setup password with a random one that
+        nobody knows. From then on the setup account is a service account the integration uses
+        by token: nobody can sign in with it, so it needs no two-step sign-in.
+        """
+        setup_agent = self.hass.data.get(DOMAIN, {}).get("setup_agent")
+        state = getattr(setup_agent, "state", None) or {}
+        return bool(state.get("users_done"))
+
     async def async_users_without_mfa(self) -> list[str]:
+        from .setup_agent import AGENT_USERNAME  # noqa: PLC0415
+
+        retired = self._setup_account_retired()
         missing = []
         for user in await self.hass.auth.async_get_users():
-            if user.system_generated or not user.is_active or getattr(user, "local_only", False):
+            if user.system_generated or not user.is_active or not user.credentials:
                 continue
-            if not user.credentials:
+            is_setup_account = any(c.data.get("username") == AGENT_USERNAME for c in user.credentials)
+            if getattr(user, "local_only", False) and not is_setup_account:
+                continue
+            if is_setup_account and retired:
+                # Also keep it to the home network, so it can never be used through the
+                # remote address, even if its token leaked
+                if not getattr(user, "local_only", False):
+                    await self.hass.auth.async_update_user(user, local_only=True)
+                continue
+            if is_setup_account:
+                # Its shared password is still live: finishing setup fixes that, not MFA
+                missing.append("__setup__")
                 continue
             if not await self.hass.auth.async_get_enabled_mfa(user):
                 missing.append(user.name or "A person")
@@ -157,6 +188,10 @@ class RemoteAccess:
         if self.claim_needed() or self.trusted_networks_on():
             problems.append({"code": "claim", "text": "Finish making this home yours first (the box still signs in home-network visitors automatically)."})
         missing = await self.async_users_without_mfa()
+        if "__setup__" in missing:
+            missing = [m for m in missing if m != "__setup__"]
+            if not any(p["code"] == "claim" for p in problems):
+                problems.append({"code": "claim", "text": "Overture is still finishing setup on this box. Try again in a few minutes."})
         if missing:
             problems.append({
                 "code": "mfa", "people": missing,
