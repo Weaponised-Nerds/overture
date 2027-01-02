@@ -48,6 +48,8 @@ const STYLE = `
     background: var(--primary-color, #03a9f4); color: var(--text-primary-color, #fff); }
   .btn.ghost { background: var(--secondary-background-color, #eee); color: var(--primary-text-color, #212121); padding: 0 12px; }
   .btn:disabled { opacity: 0.5; cursor: default; }
+  .btn.mic[hidden] { display: none; }
+  .btn.mic.recording { background: var(--error-color, #db4437); color: #fff; }
   .thumbs { display: flex; gap: 6px; padding: 0 12px; }
   .thumbs img { width: 48px; height: 48px; object-fit: cover; border-radius: 6px; }
   input[type=file] { display: none; }
@@ -60,6 +62,21 @@ const STYLE = `
     border: 1px solid var(--divider-color, #ccc); background: var(--card-background-color, #fff); color: inherit; }
   .claim .error { text-align: left; }
 `;
+
+const VOICE_MAX_SECONDS = 60;
+
+function voiceSupported() {
+  return window.isSecureContext && !!navigator.mediaDevices?.getUserMedia && typeof window.MediaRecorder === "function";
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",", 2)[1] || "");
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
 
 function escapeHtml(text) {
   return text.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
@@ -127,6 +144,7 @@ class OrchestraAgentChat extends HTMLElement {
           <input type="file" accept="image/*" capture="environment" multiple>
           <button type="button" class="btn ghost photo" title="Add a photo, for example of a label">Photo</button>
           <textarea rows="1" placeholder="Ask or answer here"></textarea>
+          <button type="button" class="btn ghost mic" title="Speak instead of typing" hidden>Speak</button>
           <button type="submit" class="btn send">Send</button>
         </form>
       </div>`;
@@ -147,6 +165,8 @@ class OrchestraAgentChat extends HTMLElement {
       }
     });
     root.querySelector(".photo").addEventListener("click", () => this._file.click());
+    this._mic = root.querySelector(".mic");
+    this._mic.addEventListener("click", () => this._toggleRecording());
     this._file.addEventListener("change", () => this._addPhotos());
     root.querySelector(".reset").addEventListener("click", () => this._reset());
     root.querySelector(".tabtoggle").addEventListener("click", () => this._toggleTab());
@@ -175,6 +195,8 @@ class OrchestraAgentChat extends HTMLElement {
     }
     this._planLimited = plan.conversations_left !== null && plan.conversations_left !== undefined;
     line.innerHTML = parts.join(" · ");
+    // Voice input (Premium): browsers only allow the microphone on https, e.g. the home's overture-remote.link address
+    this._mic.hidden = !(plan.premium && voiceSupported());
     if (plan.premium) {
       const link = document.createElement("button");
       link.className = "link";
@@ -184,6 +206,69 @@ class OrchestraAgentChat extends HTMLElement {
       line.append(link);
     }
     line.hidden = !line.childNodes.length;
+  }
+
+  // Voice input (Overture Premium): record up to a minute, then put the words in the chat box to check and send
+  async _toggleRecording() {
+    if (this._recorder) {
+      this._recorder.stop();
+      return;
+    }
+    if (this._busy || this._transcribing) return;
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (err) {
+      this._add("error", "The microphone isn't available. Allow it for this site in your browser's settings, or type instead.");
+      return;
+    }
+    const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"].find((t) => MediaRecorder.isTypeSupported(t));
+    const recorder = new MediaRecorder(stream, mimeType ? { mimeType, audioBitsPerSecond: 32000 } : undefined);
+    const chunks = [];
+    const started = Date.now();
+    recorder.addEventListener("dataavailable", (ev) => ev.data.size && chunks.push(ev.data));
+    recorder.addEventListener("stop", () => {
+      clearInterval(this._recordTimer);
+      stream.getTracks().forEach((t) => t.stop());
+      this._recorder = null;
+      this._mic.classList.remove("recording");
+      this._mic.textContent = "Speak";
+      if (Date.now() - started < 600) return; // a tap, not a recording
+      this._transcribe(new Blob(chunks, { type: recorder.mimeType || mimeType || "audio/webm" }));
+    });
+    this._recorder = recorder;
+    recorder.start();
+    this._mic.classList.add("recording");
+    const tick = () => {
+      const secs = Math.floor((Date.now() - started) / 1000);
+      this._mic.textContent = `Stop ${secs}s`;
+      if (secs >= VOICE_MAX_SECONDS && recorder.state === "recording") recorder.stop();
+    };
+    tick();
+    this._recordTimer = setInterval(tick, 500);
+  }
+
+  async _transcribe(blob) {
+    this._transcribing = true;
+    this._mic.disabled = true;
+    this._mic.textContent = "…";
+    try {
+      const audio = await blobToBase64(blob);
+      const { text } = await this._hass.callWS({ type: "overture/agent/transcribe", audio, mime: blob.type });
+      if (text) {
+        const current = this._input.value.trim();
+        this._input.value = current ? `${current} ${text}` : text;
+        this._input.focus();
+      } else {
+        this._add("note", "I didn't catch any words. Try again a little closer to the microphone.");
+      }
+    } catch (err) {
+      this._add("error", err?.message || "Voice input didn't work. Typing still does.");
+    } finally {
+      this._transcribing = false;
+      this._mic.disabled = false;
+      this._mic.textContent = "Speak";
+    }
   }
 
   // Remote access (Overture Premium): a small panel under the plan line
