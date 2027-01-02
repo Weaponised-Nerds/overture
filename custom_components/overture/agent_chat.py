@@ -62,7 +62,7 @@ SYSTEM_PROMPT = (
     "It also has a 'Remote access' link under the chat header with a QR code for their phone. Help page: "
     "https://overture.support/users/remote-access/. Mention Home Assistant Cloud or Tailscale only if they "
     "ask for something else. "
-    "Premium homes also get a Speak button next to Send for talking instead of typing; it shows only on "
+    "Premium homes also get a microphone button next to Send for talking instead of typing; it shows only on "
     "https (their overture-remote.link address), never on http://overture.local, and puts the words in the "
     "chat box for them to check. You only ever receive the text. "
     "Overture keeps notes for agents on overture.support, shared by every Overture home. When a device, "

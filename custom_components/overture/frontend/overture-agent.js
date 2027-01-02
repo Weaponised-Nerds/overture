@@ -48,6 +48,11 @@ const STYLE = `
     background: var(--primary-color, #03a9f4); color: var(--text-primary-color, #fff); }
   .btn.ghost { background: var(--secondary-background-color, #eee); color: var(--primary-text-color, #212121); padding: 0 12px; }
   .btn:disabled { opacity: 0.5; cursor: default; }
+  .btn.photo { display: inline-flex; align-items: center; justify-content: center; padding: 0 10px; }
+  .btn.photo svg { width: 20px; height: 20px; fill: currentColor; }
+  .btn.mic { display: inline-flex; align-items: center; justify-content: center; gap: 4px; padding: 0 10px; }
+  .btn.mic svg { width: 20px; height: 20px; fill: currentColor; flex: none; }
+  .btn.mic .secs { font-size: 13px; font-variant-numeric: tabular-nums; }
   .btn.mic[hidden] { display: none; }
   .btn.mic.recording { background: var(--error-color, #db4437); color: #fff; }
   .thumbs { display: flex; gap: 6px; padding: 0 12px; }
@@ -64,6 +69,10 @@ const STYLE = `
 `;
 
 const VOICE_MAX_SECONDS = 60;
+// Material Design icons (Apache 2.0): microphone, camera and stop
+const ICON_MIC = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5.3-3a5.3 5.3 0 0 1-10.6 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-1.7z"/></svg>';
+const ICON_CAMERA = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 9a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zm0 5.5a2 2 0 1 1 0-4 2 2 0 0 1 0 4zM20 5h-3.17L15 3H9L7.17 5H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2zm0 14H4V7h4.05l1.83-2h4.24l1.83 2H20v12z"/></svg>';
+const ICON_STOP = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
 
 function voiceSupported() {
   return window.isSecureContext && !!navigator.mediaDevices?.getUserMedia && typeof window.MediaRecorder === "function";
@@ -142,9 +151,9 @@ class OrchestraAgentChat extends HTMLElement {
         <div class="thumbs"></div>
         <form>
           <input type="file" accept="image/*" capture="environment" multiple>
-          <button type="button" class="btn ghost photo" title="Add a photo, for example of a label">Photo</button>
+          <button type="button" class="btn ghost photo icon" title="Add a photo, for example of a label" aria-label="Add a photo, for example of a label">${ICON_CAMERA}</button>
           <textarea rows="1" placeholder="Ask or answer here"></textarea>
-          <button type="button" class="btn ghost mic" title="Speak instead of typing" hidden>Speak</button>
+          <button type="button" class="btn ghost mic" title="Talk instead of typing" aria-label="Talk instead of typing" hidden></button>
           <button type="submit" class="btn send">Send</button>
         </form>
       </div>`;
@@ -166,6 +175,7 @@ class OrchestraAgentChat extends HTMLElement {
     });
     root.querySelector(".photo").addEventListener("click", () => this._file.click());
     this._mic = root.querySelector(".mic");
+    this._setMic("idle");
     this._mic.addEventListener("click", () => this._toggleRecording());
     this._file.addEventListener("change", () => this._addPhotos());
     root.querySelector(".reset").addEventListener("click", () => this._reset());
@@ -231,27 +241,43 @@ class OrchestraAgentChat extends HTMLElement {
       clearInterval(this._recordTimer);
       stream.getTracks().forEach((t) => t.stop());
       this._recorder = null;
-      this._mic.classList.remove("recording");
-      this._mic.textContent = "Speak";
+      this._setMic("idle");
       if (Date.now() - started < 600) return; // a tap, not a recording
       this._transcribe(new Blob(chunks, { type: recorder.mimeType || mimeType || "audio/webm" }));
     });
     this._recorder = recorder;
     recorder.start();
-    this._mic.classList.add("recording");
+    this._setMic("recording", 0);
     const tick = () => {
       const secs = Math.floor((Date.now() - started) / 1000);
-      this._mic.textContent = `Stop ${secs}s`;
+      this._setMic("recording", secs);
       if (secs >= VOICE_MAX_SECONDS && recorder.state === "recording") recorder.stop();
     };
     tick();
     this._recordTimer = setInterval(tick, 500);
   }
 
+  // The mic button: a microphone when idle, a red stop square with the seconds while recording, a spinner-ish "…" while working
+  _setMic(state, secs = 0) {
+    const mic = this._mic;
+    mic.classList.toggle("recording", state === "recording");
+    mic.disabled = state === "working";
+    if (state === "recording") {
+      mic.innerHTML = `${ICON_STOP}<span class="secs">${secs}s</span>`;
+      mic.title = "Stop recording";
+    } else if (state === "working") {
+      mic.innerHTML = `${ICON_MIC}<span class="secs">…</span>`;
+      mic.title = "Turning your words into text";
+    } else {
+      mic.innerHTML = ICON_MIC;
+      mic.title = "Talk instead of typing";
+    }
+    mic.setAttribute("aria-label", mic.title);
+  }
+
   async _transcribe(blob) {
     this._transcribing = true;
-    this._mic.disabled = true;
-    this._mic.textContent = "…";
+    this._setMic("working");
     try {
       const audio = await blobToBase64(blob);
       const { text } = await this._hass.callWS({ type: "overture/agent/transcribe", audio, mime: blob.type });
@@ -266,8 +292,7 @@ class OrchestraAgentChat extends HTMLElement {
       this._add("error", err?.message || "Voice input didn't work. Typing still does.");
     } finally {
       this._transcribing = false;
-      this._mic.disabled = false;
-      this._mic.textContent = "Speak";
+      this._setMic("idle");
     }
   }
 
