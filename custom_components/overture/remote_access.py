@@ -12,6 +12,12 @@ Safety rules, checked before remote access turns on and again on every reconnect
 - Home Assistant trusts this box (127.0.0.1) as its reverse proxy, so it sees each
   visitor's real address. Without that, every remote visitor would look like the box
   itself: "local only" would stop working and one failed login could ban everyone.
+  Home Assistant keeps its HTTP settings in .storage/http and reads an http: section
+  in configuration.yaml only once, on the first start, so Overture changes them the way
+  Home Assistant's own settings page does: it stages them as "pending", restarts, and
+  confirms them once the check passes (Home Assistant puts the old ones back after
+  5 minutes otherwise). Older Home Assistant versions without that store get the
+  marked block in configuration.yaml.
 Remote access allows Australia only unless travel is switched on.
 """
 
@@ -23,6 +29,7 @@ import json
 import logging
 import re
 import time
+from ipaddress import ip_network
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +71,47 @@ HOP_BY_HOP = {
     "transfer-encoding", "upgrade", "host", "content-length",
 }
 RESPONSE_DROP = {"connection", "keep-alive", "transfer-encoding", "content-length", "upgrade"}
+
+
+OUR_PROXIES = ("127.0.0.1/32", "::1/128")
+_HTTP_META = ("created_at", "error", "error_message")
+
+
+def remove_proxy_block(config_yaml: str) -> str:
+    """configuration.yaml without Overture's marked block (Home Assistant ignores it once its HTTP store exists)."""
+    if PROXY_BEGIN not in config_yaml:
+        return config_yaml
+    return re.sub(
+        rf"\n*^{re.escape(PROXY_BEGIN)}.*?^{re.escape(PROXY_END)}[^\n]*\n?", "\n", config_yaml,
+        flags=re.MULTILINE | re.DOTALL,
+    ).rstrip("\n") + "\n"
+
+
+def _plain(config: dict[str, Any] | None) -> dict[str, Any]:
+    return {k: v for k, v in (config or {}).items() if k not in _HTTP_META}
+
+
+def proxy_http_config(base: dict[str, Any]) -> dict[str, Any]:
+    """Home Assistant's stored HTTP settings with X-Forwarded-For on and this box trusted as the proxy."""
+    config = _plain(base)
+    proxies = [str(ip_network(p, strict=False)) for p in config.get("trusted_proxies") or []]
+    proxies += [p for p in OUR_PROXIES if p not in proxies]
+    config["trusted_proxies"] = proxies
+    config["use_x_forwarded_for"] = True
+    return config
+
+
+async def async_http_store(hass: HomeAssistant) -> Any | None:
+    """Home Assistant's HTTP settings store, or None on versions that still read them from configuration.yaml."""
+    try:
+        from homeassistant.components.http.config import async_get_and_load_store  # noqa: PLC0415
+    except ImportError:
+        return None
+    try:
+        return await async_get_and_load_store(hass)
+    except Exception:  # noqa: BLE001 - internal API; fall back to configuration.yaml
+        _LOGGER.debug("Couldn't open Home Assistant's HTTP settings", exc_info=True)
+        return None
 
 
 def add_proxy_block(config_yaml: str) -> str | None:
@@ -182,6 +230,38 @@ class RemoteAccess:
         except OSError:
             return False
 
+    async def async_proxy_waiting(self) -> bool:
+        """True when the proxy setting is saved and only a restart is needed to use it."""
+        store = await async_http_store(self.hass)
+        if store is None:
+            return await self.hass.async_add_executor_job(self.proxy_block_written)
+        pending = store.pending
+        return bool(pending and not pending.get("error") and _plain(pending) == proxy_http_config(store.stable))
+
+    async def async_confirm_proxy(self) -> bool:
+        """
+        Keep the proxy setting Overture staged, once Home Assistant is running on it and accepts the box.
+
+        Home Assistant starts a staged ("pending") HTTP config on trial and puts the old one back
+        after 5 minutes unless someone confirms it. Only a pending config that differs from the
+        current one by Overture's proxy setting alone is confirmed; anything else is left for the
+        person to confirm in Home Assistant.
+        """
+        store = await async_http_store(self.hass)
+        if store is None or not store.pending or store.active_config_type != "pending":
+            return False
+        if _plain(store.pending) != proxy_http_config(store.stable):
+            return False
+        if not await self.async_proxy_ready():
+            return False
+        try:
+            await store.async_promote_pending()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Couldn't keep the remote access proxy setting: %s", err)
+            return False
+        _LOGGER.info("Home Assistant now trusts Overture remote access as its proxy")
+        return True
+
     async def async_problems(self) -> list[dict[str, Any]]:
         """What stops remote access, each with a plain message and, where we can fix it, an action."""
         problems: list[dict[str, Any]] = []
@@ -197,8 +277,10 @@ class RemoteAccess:
                 "code": "mfa", "people": missing,
                 "text": f"Turn on two-step sign-in for {', '.join(missing)}. In Home Assistant: your profile, then Multi-factor authentication modules.",
             })
-        if not await self.async_proxy_ready():
-            written = await self.hass.async_add_executor_job(self.proxy_block_written)
+        if await self.async_proxy_ready():
+            await self.async_confirm_proxy()
+        else:
+            written = await self.async_proxy_waiting()
             problems.append({
                 "code": "proxy",
                 "text": "Home Assistant needs a restart to trust Overture's remote access." if written
@@ -210,8 +292,24 @@ class RemoteAccess:
         return problems
 
     async def async_setup_proxy(self) -> str:
-        """Write the trusted-proxy block to configuration.yaml. Returns "added", "present" or "manual"."""
+        """Save the trusted-proxy setting for the next start. Returns "added", "present" or "manual"."""
         path = Path(self.hass.config.path("configuration.yaml"))
+        store = await async_http_store(self.hass)
+        if store is not None:
+            def _tidy() -> None:
+                # Home Assistant ignores an http: section after its first start and raises a
+                # repair about it, so take out the block earlier versions of Overture wrote
+                if path.exists():
+                    text = path.read_text(encoding="utf-8")
+                    if (cleaned := remove_proxy_block(text)) != text:
+                        path.write_text(cleaned, encoding="utf-8")
+
+            await self.hass.async_add_executor_job(_tidy)
+            wanted = proxy_http_config(store.stable)
+            if _plain(store.stable) == wanted:
+                return "present"
+            await store.async_set_pending(wanted)
+            return "added"
 
         def _write() -> str:
             text = path.read_text(encoding="utf-8") if path.exists() else ""
@@ -598,6 +696,11 @@ async def async_setup_remote_access(hass: HomeAssistant, box_id: str) -> RemoteA
     async def _started(_event: Any = None) -> None:
         if not identity.registered:
             await identity.async_register()
+        # Home Assistant puts staged HTTP settings back after 5 minutes, so confirm them promptly
+        for delay in (0, 20, 60):
+            await asyncio.sleep(delay)
+            if await remote.async_confirm_proxy() or not await remote.async_proxy_waiting():
+                break
         if remote.data.get("enabled"):
             remote.async_start()
 
