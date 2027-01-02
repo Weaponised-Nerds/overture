@@ -237,6 +237,12 @@ async def _async_start_chat_agent(hass: Any) -> None:
 
         hass.data.setdefault(DOMAIN, {})["chat_agent"] = await OrchestraChatAgent.async_load(hass)
         async_register_websocket_commands(hass)
+        try:
+            from .remote_access import async_setup_remote_access
+
+            await async_setup_remote_access(hass, hass.data[DOMAIN]["chat_agent"].box_id)
+        except Exception:  # Premium extras must never stop the assistant loading
+            _LOGGER.exception("Overture remote access could not start")
         js_path = Path(__file__).parent / "frontend" / "overture-agent.js"
         await hass.http.async_register_static_paths([StaticPathConfig(AGENT_JS_URL, str(js_path), False)])
         version = (await async_get_integration(hass, DOMAIN)).version

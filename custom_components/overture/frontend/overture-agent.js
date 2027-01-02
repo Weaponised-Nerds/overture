@@ -13,6 +13,20 @@ const STYLE = `
   header { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--divider-color, #e0e0e0); }
   header h2 { flex: 1; margin: 0; font-size: 18px; font-weight: 500; }
   header button { background: none; border: 0; color: var(--secondary-text-color, #727272); font-size: 14px; cursor: pointer; padding: 6px; }
+  .plan { padding: 6px 16px; font-size: 13px; color: var(--secondary-text-color, #727272); border-bottom: 1px solid var(--divider-color, #e0e0e0); }
+  .plan[hidden] { display: none; }
+  .plan b { color: var(--primary-color, #03a9f4); font-weight: 500; }
+  .plan .link { background: none; border: 0; padding: 0; font: inherit; color: var(--primary-color, #03a9f4); cursor: pointer; text-decoration: underline; }
+  .remote { padding: 12px 16px; border-bottom: 1px solid var(--divider-color, #e0e0e0); font-size: 14px; line-height: 1.45;
+    display: flex; flex-direction: column; gap: 8px; }
+  .remote[hidden] { display: none; }
+  .remote h3 { margin: 0; font-size: 15px; font-weight: 500; }
+  .remote p { margin: 0; color: var(--secondary-text-color, #727272); }
+  .remote a { color: var(--primary-color, #03a9f4); word-break: break-all; }
+  .remote .qr svg { width: 160px; height: 160px; }
+  .remote ul { margin: 0; padding-left: 18px; }
+  .remote .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .remote label { display: flex; gap: 6px; align-items: center; }
   .log { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
   .msg { max-width: 85%; padding: 10px 12px; border-radius: 12px; line-height: 1.45; font-size: 15px; white-space: pre-wrap; word-wrap: break-word; }
   .user { align-self: flex-end; background: var(--primary-color, #03a9f4); color: var(--text-primary-color, #fff); }
@@ -85,6 +99,7 @@ class OrchestraAgentChat extends HTMLElement {
       this._loaded = true;
       this._render();
       this._loadHistory();
+      this._loadPlan();
     }
   }
 
@@ -103,6 +118,8 @@ class OrchestraAgentChat extends HTMLElement {
           <button class="reset" title="Start a new conversation">New chat</button>
           ${closable ? '<button class="close" title="Close">Close</button>' : ""}
         </header>
+        <div class="plan" hidden></div>
+        <div class="remote" hidden></div>
         <div class="log"></div>
         <div class="presets" hidden></div>
         <div class="thumbs"></div>
@@ -136,6 +153,107 @@ class OrchestraAgentChat extends HTMLElement {
     if (closable) {
       root.querySelector(".close").addEventListener("click", () => this.dispatchEvent(new CustomEvent("close")));
     }
+  }
+
+  // One quiet line under the header: Premium, and how much Assistant is left this month when a limit applies.
+  async _loadPlan(refresh = false) {
+    const line = this.shadowRoot.querySelector(".plan");
+    let plan;
+    try {
+      plan = await this._hass.callWS({ type: "overture/agent/premium", refresh });
+    } catch (err) {
+      return; // an older integration, or Conductor unreachable: show nothing
+    }
+    const parts = [];
+    if (plan.premium) parts.push(plan.status === "trial" ? "<b>Premium</b>, free for trial homes" : "<b>Premium</b>");
+    if (plan.conversations_left !== null && plan.conversations_left !== undefined) {
+      const resets = plan.resets_on
+        ? new Date(`${plan.resets_on}T00:00:00`).toLocaleDateString(undefined, { day: "numeric", month: "long" })
+        : "";
+      const left = plan.conversations_left === 0 ? "No Assistant chats left" : `About ${plan.conversations_left} Assistant chats left`;
+      parts.push(`${left} this month${resets ? ` (more on ${escapeHtml(resets)})` : ""}`);
+    }
+    this._planLimited = plan.conversations_left !== null && plan.conversations_left !== undefined;
+    line.innerHTML = parts.join(" · ");
+    if (plan.premium) {
+      const link = document.createElement("button");
+      link.className = "link";
+      link.textContent = "Remote access";
+      link.addEventListener("click", () => this._toggleRemote());
+      if (parts.length) line.append(" · ");
+      line.append(link);
+    }
+    line.hidden = !line.childNodes.length;
+  }
+
+  // Remote access (Overture Premium): a small panel under the plan line
+  async _toggleRemote() {
+    const box = this.shadowRoot.querySelector(".remote");
+    if (!box.hidden) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    box.textContent = "Checking remote access…";
+    try {
+      this._showRemote(await this._hass.callWS({ type: "overture/remote/status" }));
+    } catch (err) {
+      box.textContent = "Remote access needs a newer Overture.";
+    }
+  }
+
+  async _remoteCall(type, extra = {}) {
+    const box = this.shadowRoot.querySelector(".remote");
+    box.querySelectorAll("button, input").forEach((b) => (b.disabled = true));
+    try {
+      const result = await this._hass.callWS({ type, ...extra });
+      if (type === "overture/remote/setup_proxy") {
+        box.innerHTML = result.outcome === "manual"
+          ? `<p>This Home Assistant already has its own <code>http:</code> settings, so add these lines to them yourself, then restart:</p><pre>${escapeHtml(result.block || "")}</pre>`
+          : "<p>Done. Home Assistant is restarting. Open this again in a couple of minutes.</p>";
+        return;
+      }
+      this._showRemote({ available: true, ...result });
+    } catch (err) {
+      box.textContent = (err && err.message) || "That didn't work. Try again.";
+    }
+  }
+
+  _showRemote(status) {
+    const box = this.shadowRoot.querySelector(".remote");
+    if (!status.available) {
+      box.textContent = "Remote access isn't available on this box.";
+      return;
+    }
+    const problems = status.problems || [];
+    let html = "<h3>Remote access</h3>";
+    if (status.enabled) {
+      const state = status.connected ? "On and connected." : escapeHtml(status.error || "On, connecting…");
+      html += `<p>${state} Use this address anywhere, including the Home Assistant phone app:</p>`;
+      html += `<a href="${escapeHtml(status.url)}" target="_blank" rel="noopener">${escapeHtml(status.url)}</a>`;
+      if (status.qr_svg) html += `<div class="qr" title="Scan with your phone">${status.qr_svg}</div>`;
+      html += `<div class="row"><label><input type="checkbox" class="travel" ${status.travel ? "checked" : ""}> Allow outside Australia (travelling)</label></div>`;
+      html += '<div class="row"><button class="btn ghost off">Turn off</button></div>';
+    } else {
+      html += "<p>Reach this home from anywhere at its own private https address. Nothing is opened on your router.</p>";
+      if (problems.length) {
+        html += "<p>Before it can turn on:</p><ul>";
+        for (const p of problems) {
+          const action = p.action === "setup_proxy" ? ' <button class="link fix">Add it and restart</button>'
+            : p.action === "restart" ? ' <button class="link fix">Restart now</button>' : "";
+          html += `<li>${escapeHtml(p.text)}${action}</li>`;
+        }
+        html += "</ul>";
+      }
+      const blocked = problems.some((p) => !p.action);
+      html += `<div class="row"><button class="btn on" ${blocked || problems.length ? "disabled" : ""}>Turn on</button></div>`;
+    }
+    box.innerHTML = html;
+    box.querySelector(".on")?.addEventListener("click", () => this._remoteCall("overture/remote/enable"));
+    box.querySelector(".off")?.addEventListener("click", () => this._remoteCall("overture/remote/disable"));
+    box.querySelector(".travel")?.addEventListener("change", (ev) =>
+      this._remoteCall("overture/remote/enable", { travel: ev.target.checked }));
+    box.querySelector(".fix")?.addEventListener("click", () => this._remoteCall("overture/remote/setup_proxy"));
   }
 
   async _loadHistory() {
@@ -343,6 +461,7 @@ class OrchestraAgentChat extends HTMLElement {
           else if (event.type === "done") {
             finish();
             this._refreshTabToggle(); // the assistant may have hidden or shown the tab
+            if (this._planLimited) this._loadPlan(true); // keep "chats left" honest
           }
           this._log.scrollTop = this._log.scrollHeight;
         },

@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Any, Callable
 import uuid
 
@@ -33,6 +34,9 @@ from .setup_tools import SETUP_API_ID, SETUP_PROMPT, SOLAR_SOAK_PROMPT, TARIFF_P
 _LOGGER = logging.getLogger(__name__)
 
 RELAY_URL = "https://conductor.deezlepower.com/api/orchestra/agent/messages"
+# Premium status and this month's Assistant allowance for the box (Conductor src/premium.js).
+PREMIUM_URL = "https://conductor.deezlepower.com/api/overture/premium/status"
+PREMIUM_CACHE_SECONDS = 600
 BOX_STORE_KEY = f"{DOMAIN}.agent"
 MAX_TOOL_ROUNDS = 30
 MAX_IMAGES = 4
@@ -73,6 +77,8 @@ class OrchestraChatAgent:
         self._conversations: dict[str, list[dict[str, Any]]] = {}
         self._transcripts: dict[str, list[dict[str, Any]]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self._premium: dict[str, Any] | None = None
+        self._premium_at = 0.0
 
     @classmethod
     async def async_load(cls, hass: HomeAssistant) -> OrchestraChatAgent:
@@ -219,6 +225,26 @@ class OrchestraChatAgent:
             raise RelayError("Couldn't reach the Overture assistant. Check the internet connection and try again.") from err
 
 
+    async def async_premium(self, refresh: bool = False) -> dict[str, Any]:
+        """Premium status and allowance from Conductor, kept for ten minutes. Never raises."""
+        if not refresh and self._premium is not None and time.monotonic() - self._premium_at < PREMIUM_CACHE_SECONDS:
+            return self._premium
+        session = async_get_clientsession(self.hass)
+        try:
+            async with session.get(
+                PREMIUM_URL, headers={"X-Overture-Box": self.box_id}, timeout=aiohttp.ClientTimeout(total=15)
+            ) as resp:
+                body = await resp.json(content_type=None)
+                if resp.status != 200 or not isinstance(body, dict):
+                    return self._premium or {"known": False}
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            return self._premium or {"known": False}
+        keep = ("premium", "status", "ends_at", "first_month", "allowance_usd", "remaining_usd", "conversations_left", "resets_on")
+        self._premium = {"known": True, **{k: body.get(k) for k in keep}}
+        self._premium_at = time.monotonic()
+        return self._premium
+
+
 class RelayError(Exception):
     """The relay or the model could not answer."""
 
@@ -234,6 +260,7 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_send)
     websocket_api.async_register_command(hass, ws_claim)
     websocket_api.async_register_command(hass, ws_tab)
+    websocket_api.async_register_command(hass, ws_premium)
 
 
 def _agent(hass: HomeAssistant) -> OrchestraChatAgent | None:
@@ -264,6 +291,15 @@ def ws_status(hass: HomeAssistant, connection: websocket_api.ActiveConnection, m
             "tariff_set": bool(getattr(hass.data.get(DOMAIN, {}).get("household_profile"), "profile", None)),
         },
     )
+
+
+@websocket_api.websocket_command({vol.Required("type"): "overture/agent/premium", vol.Optional("refresh", default=False): bool})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_premium(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    agent = _agent(hass)
+    result = await agent.async_premium(msg["refresh"]) if agent is not None else {"known": False}
+    connection.send_result(msg["id"], result)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "overture/agent/history"})
