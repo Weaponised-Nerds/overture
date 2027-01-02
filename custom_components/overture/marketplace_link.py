@@ -33,7 +33,7 @@ from typing import Any
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.start import async_at_started
 
 _LOGGER = logging.getLogger(__name__)
@@ -47,6 +47,9 @@ CATEGORY = "integration"
 SIGNAL_REPOSITORY_INSTALLED = "marketplace_repository_installed"
 
 REFRESH_INTERVAL = timedelta(hours=24)
+# On a brand new box the Marketplace sets itself up only after Home Assistant has
+# started, so the first try finds nothing. Try again soon rather than tomorrow.
+RETRY_DELAYS = (timedelta(minutes=1), timedelta(minutes=3), timedelta(minutes=10), timedelta(minutes=30))
 
 
 def _manager(hass: HomeAssistant) -> Any | None:
@@ -182,8 +185,23 @@ def async_start(hass: HomeAssistant, owner_user_ids: Any = None) -> None:
     (and so read the notice) before this version existed.
     """
 
-    async def _run() -> None:
-        await async_link_safely(hass)
+    async def _run(attempt: int = 0) -> None:
+        result = await async_link_safely(hass)
+        if result.get("reason") == "no_marketplace" and attempt < len(RETRY_DELAYS):
+
+            @callback
+            def _again(_now: Any) -> None:
+                hass.async_create_background_task(_run(attempt + 1), "overture_marketplace_link")
+
+            async_call_later(hass, RETRY_DELAYS[attempt], _again)
+            return
+        if not result.get("linked"):
+            # Shows in Settings > System > Logs, so a box that isn't listed says why
+            _LOGGER.warning(
+                "Overture isn't listed in the Marketplace yet (%s%s); it tries again daily",
+                result.get("reason"),
+                f": {result['error']}" if result.get("error") else "",
+            )
         if owner_user_ids is not None:
             try:
                 for user_id in await owner_user_ids():

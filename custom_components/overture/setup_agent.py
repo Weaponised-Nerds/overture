@@ -204,8 +204,7 @@ class OrchestraSetupAgent:
             report["automations"] = await self.async_prefill_automations()
             report["dashboard"] = await self.async_build_dashboard()
             await self._async_drop_hacs_leftovers()
-            if first:
-                await self._async_apply_theme()
+            await self._async_apply_theme()
             if first:
                 report["users"] = list(self.state.get("logins_created", []))
                 await self.async_retire_agent_credentials()
@@ -362,15 +361,19 @@ class OrchestraSetupAgent:
             await self.async_remove_items([PUNCH_HACS])
 
     async def _async_apply_theme(self) -> None:
-        """Give a fresh box the Conductor look, once."""
+        """Give a fresh box the Conductor look, retrying on later passes until it works."""
         if self.state.get("theme_applied"):
             return
         from .theme_installer import async_install_theme
 
         try:
-            await async_install_theme(self.hass, apply=True)
+            result = await async_install_theme(self.hass, apply=True)
         except Exception as err:  # a theme is never worth failing setup over
-            _LOGGER.info("Overture could not apply the Conductor theme: %s", err)
+            result = {"error": str(err)}
+        if result.get("error"):
+            # Recorded only once it works, so the next pass tries again
+            _LOGGER.warning("Overture could not apply the Conductor theme yet: %s", result["error"])
+            return
         self.state["theme_applied"] = True
 
     async def async_setup_users(self) -> list[str]:

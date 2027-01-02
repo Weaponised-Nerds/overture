@@ -171,6 +171,10 @@ class OrchestraSetupAPI(llm.API):
                 SetTariffProfileTool(),
                 SetApplianceRemindersTool(),
                 SetAssistantTabTool(),
+                GetRemoteAccessTool(),
+                SetRemoteAccessTool(),
+                SearchSupportNotesTool(),
+                ReadSupportNoteTool(),
             ],
         )
 
@@ -749,6 +753,86 @@ class SetAssistantTabTool(_AdminTool):
             return {"error": "The Overture assistant is not running."}
         await agent.async_set_tab_hidden(not args["visible"])
         return {"tab_visible": not agent.tab_hidden}
+
+
+class GetRemoteAccessTool(_AdminTool):
+    name = "overture_get_remote_access"
+    description = (
+        "Overture remote access (part of Overture Premium, free for trial homes): whether it is on, the "
+        "home's https://<three-words>.overture-remote.link address, whether the box is connected, whether "
+        "travel (use from outside Australia) is allowed, and what still stops it being turned on."
+    )
+
+    async def _async_run(self, hass: HomeAssistant, args: dict[str, Any]) -> dict[str, Any]:
+        from .remote_access import _remote  # noqa: PLC0415
+
+        remote = _remote(hass)
+        if remote is None:
+            return {"error": "Remote access isn't available on this box."}
+        status = remote.status()
+        if not status["enabled"]:
+            status["problems"] = await remote.async_problems()
+        return status
+
+
+class SetRemoteAccessTool(_AdminTool):
+    name = "overture_set_remote_access"
+    description = (
+        "Turn Overture remote access on or off, and allow or stop use from outside Australia (travel). "
+        "Only call this after the person has said yes to it in this chat. Turning it on can come back with "
+        "problems to fix first (two-step sign-in for each person, finishing the claim, or a Home Assistant "
+        "setting that needs a restart): explain them plainly. For the setting and restart, point the person to "
+        "the 'Remote access' link under this chat's header, which has a button for it."
+    )
+    parameters = vol.Schema({vol.Required("enabled"): bool, vol.Optional("travel"): bool})
+
+    async def _async_run(self, hass: HomeAssistant, args: dict[str, Any]) -> dict[str, Any]:
+        from .remote_access import _remote  # noqa: PLC0415
+
+        remote = _remote(hass)
+        if remote is None:
+            return {"error": "Remote access isn't available on this box."}
+        if not args["enabled"]:
+            return await remote.async_disable()
+        return await remote.async_enable(args.get("travel"))
+
+
+class SearchSupportNotesTool(_AdminTool):
+    name = "overture_search_support"
+    description = (
+        "Search Overture's support notes for agents on overture.support: known workarounds, what not to "
+        "do, and which help article to send the person to, for specific hardware (brands, models, Home "
+        "Assistant integrations) and Overture features. Search by brand, model, integration domain or "
+        "symptom, e.g. 'fronius no data' or 'airtouch zones'. Then read a match with overture_read_support_note. "
+        "The search runs on this box; nothing about the home is sent."
+    )
+    parameters = vol.Schema({vol.Required("query"): str})
+
+    async def _async_run(self, hass: HomeAssistant, args: dict[str, Any]) -> dict[str, Any]:
+        from .support_notes import SupportNotesError, async_search  # noqa: PLC0415
+
+        try:
+            return await async_search(hass, args["query"])
+        except SupportNotesError as err:
+            return {"error": str(err)}
+
+
+class ReadSupportNoteTool(_AdminTool):
+    name = "overture_read_support_note"
+    description = (
+        "Read one Overture support note by its id from overture_search_support (Markdown: symptoms, "
+        "workaround, do not, articles for the person). Use id 'rules' for the rules for agents working on an "
+        "Overture home. Follow a note's 'Do not' section, and link its human articles rather than pasting them."
+    )
+    parameters = vol.Schema({vol.Required("id"): str})
+
+    async def _async_run(self, hass: HomeAssistant, args: dict[str, Any]) -> dict[str, Any]:
+        from .support_notes import SupportNotesError, async_read  # noqa: PLC0415
+
+        try:
+            return await async_read(hass, args["id"])
+        except SupportNotesError as err:
+            return {"error": str(err)}
 
 
 class CheckUpdatesTool(_AdminTool):

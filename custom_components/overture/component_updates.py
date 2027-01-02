@@ -53,6 +53,23 @@ ORCHESTRA_REPOSITORY_ID = "1468630872"
 MARKETPLACE_DOMAIN = "marketplace"
 
 
+async def _async_link_marketplace(hass: HomeAssistant, name: str) -> None:
+    """
+    List Overture in the Marketplace first when it isn't yet (a box that has just
+    started), so the Marketplace owns the update from then on. Best effort.
+    """
+    if name != "overture" or marketplace_entity_id(hass, name):
+        return
+    try:
+        from .marketplace_link import async_link_safely
+    except ImportError:
+        return
+    result = await async_link_safely(hass)
+    if result.get("changed"):
+        # Its update entity is added by a dispatcher signal; let that run
+        await hass.async_block_till_done()
+
+
 class UpdateError(Exception):
     """Why an update couldn't be checked or installed, in plain words."""
 
@@ -81,6 +98,7 @@ def marketplace_entity_id(hass: HomeAssistant, name: str) -> str | None:
 async def async_check(hass: HomeAssistant, name: str) -> dict[str, Any]:
     if name not in COMPONENTS:
         raise UpdateError(f"Overture can only update {', '.join(COMPONENTS)}.")
+    await _async_link_marketplace(hass, name)
     if entity_id := marketplace_entity_id(hass, name):
         installed = await hass.async_add_executor_job(installed_version, hass, name)
         status: dict[str, Any] = {
@@ -122,6 +140,7 @@ async def async_install(hass: HomeAssistant, name: str, tag: str | None = None) 
     """Download and install a release. Returns whether a restart is needed."""
     if name not in COMPONENTS:
         raise UpdateError(f"Overture can only update {', '.join(COMPONENTS)}.")
+    await _async_link_marketplace(hass, name)
     if entity_id := marketplace_entity_id(hass, name):
         # Swapping files under the Marketplace would leave it with the wrong version on
         # record, so the Marketplace installs it
@@ -134,7 +153,7 @@ async def async_install(hass: HomeAssistant, name: str, tag: str | None = None) 
         async with session.get(spec["zip_url"].format(tag=tag), timeout=TIMEOUT) as resp:
             if resp.status != 200:
                 raise UpdateError(f"Couldn't download {name} {tag} ({resp.status}).")
-            data = await resp.content.read(MAX_ZIP_BYTES + 1)
+            data = await _read_capped(resp, MAX_ZIP_BYTES + 1)
     except (aiohttp.ClientError, TimeoutError) as err:
         raise UpdateError("Couldn't reach GitHub. Check the internet connection.") from err
     if len(data) > MAX_ZIP_BYTES:
@@ -143,6 +162,23 @@ async def async_install(hass: HomeAssistant, name: str, tag: str | None = None) 
     version = await hass.async_add_executor_job(_swap_in, data, spec["zip_dir"], name, target)
     _LOGGER.info("Overture installed %s %s", name, version)
     return {"component": name, "installed": version, "restart_needed": is_running(hass, name)}
+
+
+async def _read_capped(resp: aiohttp.ClientResponse, limit: int) -> bytes:
+    """
+    The whole body, stopping once it passes limit.
+
+    resp.content.read(n) returns whatever has arrived so far, not n bytes, so a release of
+    a few megabytes came back cut short and failed the zip check (0.19.0 to 0.19.1).
+    """
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in resp.content.iter_chunked(64 * 1024):
+        chunks.append(chunk)
+        size += len(chunk)
+        if size >= limit:
+            break
+    return b"".join(chunks)
 
 
 async def _async_install_through_marketplace(
@@ -196,6 +232,7 @@ def _swap_in(data: bytes, zip_dir: str, name: str, target: Path) -> str:
         manifest = json.loads((staging / "manifest.json").read_text(encoding="utf-8"))
     except (zipfile.BadZipFile, OSError, ValueError) as err:
         shutil.rmtree(staging, ignore_errors=True)
+        _LOGGER.warning("The %s download (%d bytes) wasn't a valid release: %s", name, len(data), err)
         raise UpdateError(f"The {name} download wasn't a valid release.") from err
     if manifest.get("domain") != name:
         shutil.rmtree(staging, ignore_errors=True)
